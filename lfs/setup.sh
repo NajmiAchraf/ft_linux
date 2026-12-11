@@ -1414,178 +1414,204 @@ systemctl mask tmp.mount
 # Chapter 10
 # ###################################################
 
-## Partitioning
+# ###################################################
+# Chapter 10. Install the built LFS system to /dev/sdb
+# ###################################################
+set -Eeuo pipefail
 
-sudo fdisk /dev/sdb
+export LFS="${LFS:-/lfs}"
+export LOGIN="${LOGIN:-anajmi}"
+export KVER="${KVER:-7.1.8}"
+DISK_DEVICE="${DISK_DEVICE:-/dev/sdb}"
+BOOT_PART="${BOOT_PART:-${DISK_DEVICE}1}"
+SWAP_PART="${SWAP_PART:-${DISK_DEVICE}2}"
+ROOT_PART="${ROOT_PART:-${DISK_DEVICE}3}"
+JOBS="${JOBS:-$(nproc)}"
+LFS_ARCHIVE="${LFS_ARCHIVE:-${HOME}/lfs-final-system.tar.xz}"
 
-"""
-n
-p
-1
-[ENTER]          ← first sector, accept default
-+512M            ← last sector
+fail() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 1
+}
 
-n
-p
-2
-[ENTER]
-+2G
+[[ $EUID -eq 0 ]] || fail "Run setup.sh as root."
+[[ "$LOGIN" =~ ^[a-z_][a-z0-9_-]*$ ]] || fail "LOGIN must be a lowercase Linux username."
+[[ -d "$LFS/usr" && -d "$LFS/etc" ]] || fail "$LFS does not contain the built LFS system."
+[[ -f "$LFS/sources/linux-$KVER.tar.xz" ]] || fail "Missing $LFS/sources/linux-$KVER.tar.xz."
+[[ -b "$DISK_DEVICE" ]] || fail "$DISK_DEVICE is not an attached block device."
+[[ -b "$BOOT_PART" && -b "$SWAP_PART" && -b "$ROOT_PART" ]] ||
+  fail "Prepare $BOOT_PART (ext4), $SWAP_PART (swap), and $ROOT_PART (ext4) manually."
 
-n
-p
-3
-[ENTER]
-[ENTER]          ← last sector, accept default = rest of disk
+disk_name="${DISK_DEVICE##*/}"
+for partition in "$BOOT_PART" "$SWAP_PART" "$ROOT_PART"; do
+  [[ "$(lsblk -dnro PKNAME "$partition")" == "$disk_name" ]] ||
+    fail "$partition is not a partition of $DISK_DEVICE."
+done
 
-t
-2
-82
+[[ "$(lsblk -dnro PTTYPE "$DISK_DEVICE")" == "dos" ]] ||
+  fail "Legacy BIOS mode requires an MBR/DOS partition table for this three-partition layout."
+[[ "$(blkid -o value -s TYPE "$BOOT_PART")" == "ext4" ]] ||
+  fail "$BOOT_PART must already contain an ext4 filesystem."
+[[ "$(blkid -o value -s TYPE "$ROOT_PART")" == "ext4" ]] ||
+  fail "$ROOT_PART must already contain an ext4 filesystem."
+[[ "$(blkid -o value -s TYPE "$SWAP_PART")" == "swap" ]] ||
+  fail "$SWAP_PART must already be initialized as swap."
 
-a
-1
+LFS_ARCHIVE="$(realpath -m "$LFS_ARCHIVE")"
+case "$LFS_ARCHIVE" in
+  "$LFS"/*) fail "LFS_ARCHIVE must be outside $LFS so mounting the target cannot hide it." ;;
+esac
+[[ ! -e "$LFS_ARCHIVE" ]] || fail "$LFS_ARCHIVE already exists; choose a different LFS_ARCHIVE path."
+! mountpoint -q "$LFS" || fail "$LFS is already a mountpoint; use a separate build directory."
 
-p                ← review before committing
-w
-"""
+for path in "$LFS/dev" "$LFS/proc" "$LFS/sys" "$LFS/run"; do
+  ! mountpoint -q "$path" || fail "Unmount $path before finalizing the disk."
+done
+for partition in "$BOOT_PART" "$SWAP_PART" "$ROOT_PART"; do
+  ! findmnt -rn -S "$partition" >/dev/null ||
+    fail "$partition is already mounted; unmount it before finalizing."
+done
 
-sudo mkfs.ext4 /dev/sdb1
-sudo mkswap /dev/sdb2
-sudo mkfs.ext4 /dev/sdb3
+mkdir -p "$(dirname "$LFS_ARCHIVE")"
+printf 'Saving the completed LFS tree to %s...\n' "$LFS_ARCHIVE"
+tar -cJpf "$LFS_ARCHIVE" -C "$LFS" .
 
-# ##########################################
-# Mount the hard drive
-# ##########################################
+mkdir -p "$LFS"
+mount "$ROOT_PART" "$LFS"
+unexpected_entry="$(find "$LFS" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit)"
+[[ -z "$unexpected_entry" ]] ||
+  fail "$ROOT_PART is not empty (found $unexpected_entry); refusing to overwrite its contents."
+tar -xJpf "$LFS_ARCHIVE" -C "$LFS"
 
-export LFS=/lfs
-export LFS_VERSION=13.1
+mkdir -p "$LFS/boot"
+mount "$BOOT_PART" "$LFS/boot"
 
-sudo mount /dev/sdb3 /lfs
-sudo mkdir -pv /lfs/boot
-sudo mount /dev/sdb1 /lfs/boot
+root_uuid="$(blkid -s UUID -o value "$ROOT_PART")"
+boot_uuid="$(blkid -s UUID -o value "$BOOT_PART")"
+root_partuuid="$(blkid -s PARTUUID -o value "$ROOT_PART")"
+[[ -n "$root_uuid" && -n "$boot_uuid" && -n "$root_partuuid" ]] ||
+  fail "Could not read UUIDs for the prepared LFS partitions."
 
-# Extract lfs into the hard drive
-cd $LFS
-tar -xpf $HOME/lfs-temp-tools-13.1-systemd.tar.xz
-
-# Mount Virtual kernel
-mount -v --bind /dev $LFS/dev
-mount -vt devpts devpts -o gid=5,mode=0620 $LFS/dev/pts
-mount -vt proc proc $LFS/proc
-mount -vt sysfs sysfs $LFS/sys
-mount -vt tmpfs tmpfs $LFS/run
-if [ -h $LFS/dev/shm ]; then
-  install -v -d -m 1777 $LFS$(realpath /dev/shm)
-else
-  mount -vt tmpfs -o nosuid,nodev tmpfs $LFS/dev/shm
-fi
-
-# Chroot
-sudo chroot "$LFS" /usr/bin/env -i   \
-    HOME=/root                  \
-    TERM="$TERM"                \
-    PS1='(lfs chroot) \u:\w\$ ' \
-    PATH=/usr/bin:/usr/sbin     \
-    MAKEFLAGS="-j$(nproc)"      \
-    TESTSUITEFLAGS="-j$(nproc)" \
-    /bin/bash --login
-
-
-# Unmout Virtual kernel
-mountpoint -q $LFS/dev/shm && umount $LFS/dev/shm
-umount $LFS/dev/pts
-umount $LFS/{sys,proc,run,dev}
-
-# ####################################
-# Install kernel
-
-export LOGIN=anajmi
-export KVER=7.1.8
-
-cat > /etc/fstab << "EOF"
-# file system  mount-point    fs-type  options             dump  fsck order
-/dev/sda3      /              ext4     defaults            1     1
-/dev/sda1      /boot          ext4     defaults            1     2
-/dev/sda2      swap           swap     pri=1               0     0
+cat > "$LFS/etc/fstab" <<EOF
+# device       mountpoint  type  options   dump  pass
+UUID=$root_uuid  /          ext4  defaults  1     1
+UUID=$boot_uuid  /boot      ext4  defaults  1     2
+UUID=$(blkid -s UUID -o value "$SWAP_PART")  swap  swap  pri=1  0  0
 EOF
 
+cleanup_mounts() {
+  set +e
+  for path in "$LFS/run" "$LFS/sys" "$LFS/proc" "$LFS/dev"; do
+    mountpoint -q "$path" && umount -R "$path"
+  done
+}
+trap cleanup_mounts EXIT
 
-# Put Kernel source code in /usr/src/kernel
-mkdir -pv /usr/src
-tar -xf /sources/linux-$KVER.tar.xz -C /usr/src
-mv -v /usr/src/linux-$KVER /usr/src/kernel-$KVER
-cd /usr/src/kernel-$KVER
+mkdir -p "$LFS/dev" "$LFS/proc" "$LFS/sys" "$LFS/run" "$LFS/boot/grub"
+mount --rbind /dev "$LFS/dev"
+mount --make-rslave "$LFS/dev"
+mount -t proc proc "$LFS/proc"
+mount --rbind /sys "$LFS/sys"
+mount --make-rslave "$LFS/sys"
+mount -t tmpfs tmpfs "$LFS/run"
+
+# Keep kernel, bootloader, and account changes inside the installed LFS root.
+chroot "$LFS" /usr/bin/env -i \
+  HOME=/root \
+  TERM="${TERM:-linux}" \
+  PATH=/usr/bin:/usr/sbin \
+  LOGIN="$LOGIN" \
+  KVER="$KVER" \
+  DISK_DEVICE="$DISK_DEVICE" \
+  ROOT_PARTUUID="$root_partuuid" \
+  BOOT_UUID="$boot_uuid" \
+  JOBS="$JOBS" \
+  /bin/bash --login -c '
+set -Eeuo pipefail
+
+mkdir -p /usr/src
+if [[ ! -d "/usr/src/kernel-$KVER" ]]; then
+  tar -xf "/sources/linux-$KVER.tar.xz" -C /usr/src
+  mv "/usr/src/linux-$KVER" "/usr/src/kernel-$KVER"
+fi
+
+cd "/usr/src/kernel-$KVER"
 make mrproper
-
-
-
-# Set your login in the version string. This is what produces Linux kernel 7.1.8-<login>:
-make menuconfig
-General setup → Local version - append to kernel release
-
-
+make defconfig
 scripts/config --disable LOCALVERSION_AUTO
-grep LOCALVERSION .config
-make oldconfig
-make prepare
-make kernelrelease
-
-grep -E "LOCALVERSION|SATA_AHCI|EXT4_FS|DEVTMPFS" .config
-"""
-CONFIG_LOCALVERSION="-anajmi"
-# CONFIG_LOCALVERSION_AUTO is not set
-CONFIG_DEVTMPFS=y
-CONFIG_DEVTMPFS_MOUNT=y
-# CONFIG_DEVTMPFS_SAFE is not set
-CONFIG_SATA_AHCI=y
-# CONFIG_SATA_AHCI_PLATFORM is not set
-CONFIG_EXT4_FS=y
-CONFIG_EXT4_FS_POSIX_ACL=y
-CONFIG_EXT4_FS_SECURITY=y
-"""
-
-grep -E "CONFIG_E1000|CONFIG_CGROUPS|CONFIG_FHANDLE|CONFIG_TMPFS_POSIX_ACL" .config
-"""
-CONFIG_CGROUPS=y
-CONFIG_FHANDLE=y
-CONFIG_E1000=y
-CONFIG_E1000E=y
-CONFIG_E1000E_HWTS=y
-CONFIG_TMPFS_POSIX_ACL=y
-"""
-
-make -j$(nproc)
+scripts/config --set-str LOCALVERSION "-$LOGIN"
+scripts/config --enable DEVTMPFS
+scripts/config --enable DEVTMPFS_MOUNT
+scripts/config --enable ATA
+scripts/config --enable SCSI
+scripts/config --enable BLK_DEV_SD
+scripts/config --enable SATA_AHCI
+scripts/config --enable EXT4_FS
+scripts/config --enable E1000
+scripts/config --enable E1000E
+make olddefconfig
+make menuconfig
+scripts/config --disable LOCALVERSION_AUTO
+scripts/config --set-str LOCALVERSION "-$LOGIN"
+scripts/config --enable DEVTMPFS
+scripts/config --enable DEVTMPFS_MOUNT
+scripts/config --enable ATA
+scripts/config --enable SCSI
+scripts/config --enable BLK_DEV_SD
+scripts/config --enable SATA_AHCI
+scripts/config --enable EXT4_FS
+make olddefconfig
+make -j"$JOBS"
 make modules_install
 
-# Install the kernel with the required name
-cp -iv arch/x86/boot/bzImage /boot/vmlinuz-$KVER-$LOGIN # The first line is the subject requirement
-cp -iv System.map /boot/System.map-$KVER
-cp -iv .config /boot/config-$KVER
+install -Dm0644 arch/x86/boot/bzImage "/boot/vmlinuz-$KVER-$LOGIN"
+install -Dm0644 System.map "/boot/System.map-$KVER-$LOGIN"
+install -Dm0644 .config "/boot/config-$KVER-$LOGIN"
 
-# makes cat /etc/os-release at the defense show your distro instead of a generic LFS string
-cat > /etc/os-release << EOF
+cat > /etc/os-release <<OSREL
 NAME="$LOGIN-linux"
 VERSION="1.0"
 ID=${LOGIN}linux
 PRETTY_NAME="$LOGIN-linux 1.0"
-EOF
+OSREL
 
-# ################################################
-### Grub
-# Configure grub and install grub
-
-cat > /boot/grub/grub.cfg << "EOF"
+mkdir -p /boot/grub
+cat > /boot/grub/grub.cfg <<GRUB
 set default=0
 set timeout=5
-
+insmod part_msdos
 insmod ext2
-set root=(hd0,1)
-
-menuentry "anajmi-linux, Linux 7.1.8-anajmi" {
-    linux /vmlinuz-7.1.8-anajmi root=/dev/sda3 ro loglevel=3
+search --no-floppy --fs-uuid --set=root $BOOT_UUID
+menuentry "$LOGIN-linux, Linux $KVER-$LOGIN" {
+    linux /vmlinuz-$KVER-$LOGIN root=PARTUUID=$ROOT_PARTUUID ro rootwait loglevel=3
 }
-EOF
+GRUB
 
+grub-install --target=i386-pc --recheck --boot-directory=/boot "$DISK_DEVICE"
 
+pwconv
+grpconv
+if getent passwd tester >/dev/null; then
+  userdel --remove tester
+fi
+if ! getent group "$LOGIN" >/dev/null; then
+  groupadd "$LOGIN"
+fi
+if ! id "$LOGIN" >/dev/null 2>&1; then
+  useradd --create-home --gid "$LOGIN" --shell /bin/bash \
+    --groups wheel,audio,video,input "$LOGIN"
+fi
 
-grub-install --target=i386-pc /dev/sdb
+printf "Set the password for the new LFS user %s:\n" "$LOGIN"
+passwd "$LOGIN"
+printf "Set the root password for the new LFS system:\n"
+passwd root
+'
+
+cleanup_mounts
+trap - EXIT
+printf '\nLFS finalization completed.\n'
+printf 'The prepared disk was not partitioned or formatted.\n'
+printf 'Boot in legacy BIOS mode from %s.\n' "$DISK_DEVICE"
+printf 'The final LFS login is %s; the temporary build account remains in the build environment only.\n' "$LOGIN"
 
