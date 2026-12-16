@@ -82,11 +82,11 @@ build_binutils_pass1() {
 
 build_gcc_pass1() {
   extract_package gcc-16.2.0.tar.xz gcc-16.2.0
-  tar -xf mpfr-4.2.2.tar.xz
+  tar -xf ../mpfr-4.2.2.tar.xz
   mv -v mpfr-4.2.2 mpfr
-  tar -xf gmp-6.3.0.tar.xz
+  tar -xf ../gmp-6.3.0.tar.xz
   mv -v gmp-6.3.0 gmp
-  tar -xf mpc-1.4.1.tar.xz
+  tar -xf ../mpc-1.4.1.tar.xz
   mv -v mpc-1.4.1 mpc
   sed -e '/m64=/s/lib64/lib/' -i.orig gcc/config/i386/t-linux64
   mkdir -v build
@@ -400,11 +400,11 @@ build_binutils_pass2() {
 
 build_gcc_pass2() {
   extract_package gcc-16.2.0.tar.xz gcc-16.2.0
-  tar -xf mpfr-4.2.2.tar.xz
+  tar -xf ../mpfr-4.2.2.tar.xz
   mv -v mpfr-4.2.2 mpfr
-  tar -xf gmp-6.3.0.tar.xz
+  tar -xf ../gmp-6.3.0.tar.xz
   mv -v gmp-6.3.0 gmp
-  tar -xf mpc-1.4.1.tar.xz
+  tar -xf ../mpc-1.4.1.tar.xz
   mv -v mpc-1.4.1 mpc
   sed -e '/m64=/s/lib64/lib/' -i.orig gcc/config/i386/t-linux64
   mkdir -v build
