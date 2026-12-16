@@ -279,8 +279,12 @@ run_lfs_build() {
   [[ -w "$LFS/sources" ]] || fail "$LFS/sources is not writable. Re-run ./setup.sh prepare."
   install -d -m 0755 -o lfs -g lfs "$LFS/.ft-linux-build-state" "$LFS/logs"
   local stage="$1" target="$(uname -m)-lfs-linux-gnu"
+  local worker="$LFS/.ft-linux-build-state/build-lfs-stage.sh"
   [[ "$stage" == chapter5 || "$stage" == chapter6 ]] || fail 'Internal error: invalid build stage.'
-  [[ -x "$SCRIPT_DIR/scripts/build-lfs-stage.sh" ]] || fail "Missing build worker: $SCRIPT_DIR/scripts/build-lfs-stage.sh"
+  [[ -f "$SCRIPT_DIR/scripts/build-lfs-stage.sh" ]] || fail "Missing build worker: $SCRIPT_DIR/scripts/build-lfs-stage.sh"
+  # The project may be stored below /root, which the lfs user cannot traverse.
+  # Copy the worker to the mounted LFS filesystem and execute that accessible copy.
+  install -m 0755 -o lfs -g lfs "$SCRIPT_DIR/scripts/build-lfs-stage.sh" "$worker"
   if [[ "$stage" == chapter6 ]]; then
     [[ -x "$LFS/tools/bin/$target-gcc" ]] || fail 'Chapter 5 cross GCC is missing. Run ./setup.sh build-chapter5 first.'
     [[ -f "$LFS/usr/lib/libc.so.6" ]] || fail 'Chapter 5 Glibc is missing. Run ./setup.sh build-chapter5 first.'
@@ -293,7 +297,7 @@ run_lfs_build() {
     PATH="$LFS/tools/bin:/usr/bin:/bin" \
     CONFIG_SITE="$LFS/usr/share/config.site" LC_ALL=POSIX \
     MAKEFLAGS="-j$JOBS" \
-    "$SCRIPT_DIR/scripts/build-lfs-stage.sh" "$stage"
+    "$worker" "$stage"
   info "$stage completed successfully."
 }
 
