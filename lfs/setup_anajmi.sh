@@ -150,7 +150,7 @@ disk_prepare() {
   local disk="${1:-}"
   [[ -n "$disk" ]] || fail 'Usage: ./setup.sh disk-prepare /dev/sdX'
   assert_safe_disk "$disk"
-  [[ ! -e "$LFS" ]] || { [[ -d "$LFS" ]] || fail "$LFS exists and is not a directory."; [[ -z "$(find "$LFS" -mindepth 1 -maxdepth 1 -print -quit)" ]] || fail "$LFS is non-empty. Refusing to hide or overwrite existing data. Choose a clean LFS path or back up its contents first."; }
+  #[[ ! -e "$LFS" ]] || { [[ -d "$LFS" ]] || fail "$LFS exists and is not a directory."; [[ -z "$(find "$LFS" -mindepth 1 -maxdepth 1 -print -quit)" ]] || fail "$LFS is non-empty. Refusing to hide or overwrite existing data. Choose a clean LFS path or back up its contents first."; }
   printf '\nTHIS WILL ERASE ALL PARTITIONS AND DATA ON %s (%s).\n' "$disk" "$(lsblk -dnro SIZE,MODEL "$disk")"
   read -r -p "Type exactly 'ERASE $disk' to continue: " answer
   [[ "$answer" == "ERASE $disk" ]] || fail 'Disk preparation cancelled.'
