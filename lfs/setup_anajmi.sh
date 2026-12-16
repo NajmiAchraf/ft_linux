@@ -226,7 +226,8 @@ step_ch5() {
   require_root
   log "Chapter 5: Cross-Toolchain (running as user 'lfs')"
 
-  su - lfs -c '
+  local lfs_script
+  lfs_script=$(cat << 'LFSEOF'
 set -Eeuo pipefail
 source ~/.bashrc
 cd "$LFS/sources"
@@ -247,7 +248,7 @@ run_pkg() {
 }
 
 # 5.2 Binutils - Pass 1
-run_pkg "binutils-"*.tar.xz '\''
+run_pkg "binutils-"*.tar.xz '
   mkdir -v build && cd build
   ../configure --prefix=$LFS/tools \
                --with-sysroot=$LFS \
@@ -258,17 +259,17 @@ run_pkg "binutils-"*.tar.xz '\''
                --enable-default-hash-style=gnu
   make
   make install
-'\''
+'
 
-# 5.3 GCC - Pass 1 (adjust --with-glibc-version if needed for your book)
-run_pkg "gcc-"*.tar.xz '\''
+# 5.3 GCC - Pass 1
+run_pkg "gcc-"*.tar.xz '
   tar -xf "$LFS/sources/"mpfr-*.tar.xz -C . && mv -v mpfr-* mpfr
   tar -xf "$LFS/sources/"gmp-*.tar.xz  -C . && mv -v gmp-*  gmp
   tar -xf "$LFS/sources/"mpc-*.tar.gz  -C . && mv -v mpc-*  mpc
 
   case $(uname -m) in
     x86_64)
-      sed -e '\''/m64=/s/lib64/lib/'\'' -i.orig gcc/config/i386/t-linux64
+      sed -e "/m64=/s/lib64/lib/" -i.orig gcc/config/i386/t-linux64
     ;;
   esac
 
@@ -298,18 +299,18 @@ run_pkg "gcc-"*.tar.xz '\''
   cd ..
   cat gcc/limitx.h gcc/glimits.h gcc/limity.h > \
     `dirname $($LFS_TGT-gcc -print-libgcc-file-name)`/include/limits.h
-'\''
+'
 
 # 5.4 Linux API Headers
-run_pkg "linux-"*.tar.xz '\''
+run_pkg "linux-"*.tar.xz '
   make mrproper
   make headers
-  find usr/include -type f ! -name '\''*.h'\'' -delete
+  find usr/include -type f ! -name "*.h" -delete
   cp -rv usr/include $LFS/usr
-'\''
+'
 
 # 5.5 Glibc
-run_pkg "glibc-"*.tar.xz '\''
+run_pkg "glibc-"*.tar.xz '
   case $(uname -m) in
     i?86)   ln -sfv ld-linux.so.2 $LFS/lib/ld-lsb.so.3 ;;
     x86_64) ln -sfv ../lib/ld-linux-x86-64.so.2 $LFS/lib64
@@ -330,15 +331,15 @@ run_pkg "glibc-"*.tar.xz '\''
   make
   make DESTDIR=$LFS install
 
-  sed '\''/RTLDLIST=/s@/usr@@g'\'' -i $LFS/usr/bin/ldd
+  sed "/RTLDLIST=/s@/usr@@g" -i $LFS/usr/bin/ldd
 
   echo "int main(){}" | $LFS_TGT-gcc -xc -
   readelf -l a.out | grep ld-linux
   rm -v a.out
-'\''
+'
 
-# 5.6 Libstdc++ from GCC (verify GCC version directory path in /usr/include/c++/)
-run_pkg "gcc-"*.tar.xz '\''
+# 5.6 Libstdc++ from GCC
+run_pkg "gcc-"*.tar.xz '
   mkdir -v build && cd build
   ../libstdc++-v3/configure --host=$LFS_TGT \
                             --build=$(../config.guess) \
@@ -350,8 +351,11 @@ run_pkg "gcc-"*.tar.xz '\''
   make
   make DESTDIR=$LFS install
   rm -v $LFS/usr/lib/lib{stdc++{,exp,fs},supc++}.la
-'\''
 '
+LFSEOF
+)
+
+  su - lfs -c "$lfs_script"
   mark_done "ch5"
 }
 
