@@ -145,6 +145,7 @@ assert_safe_disk() {
 }
 
 disk_prepare() {
+  export PATH=$PATH:/sbin:/usr/sbin
   need_root; need_cmd parted; need_cmd mkfs.ext4; need_cmd mkswap; need_cmd partprobe
   local disk="${1:-}"
   [[ -n "$disk" ]] || fail 'Usage: ./setup.sh disk-prepare /dev/sdX'
