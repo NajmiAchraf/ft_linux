@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # ft_linux helper for an x86_64 VirtualBox guest, based on LFS 13.1-systemd.
-# This script manages the host, target disk, chroot entry, checks and final boot setup.
-# The package-by-package build remains governed by the official LFS book.
+# This script manages the host, target disk, Chapters 5-6 builds, chroot and final boot setup.
 set -Eeuo pipefail
 
 LFS="${LFS:-/lfs}"
@@ -11,6 +10,7 @@ HOSTNAME_LFS="${HOSTNAME_LFS:-anajmi}"
 KVER="${KVER:-7.1.8}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 2)}"
 TERM_LFS="${TERM:-linux}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 info() { printf '\n==> %s\n' "$*"; }
@@ -39,7 +39,9 @@ Commands:
   umount               Unmount LFS virtual filesystems, boot, swap and root safely
   sources              Download official LFS 13.1-systemd sources and verify MD5
   prepare              Create LFS directories and the temporary host-side lfs user
-  enter-lfs            Open a login shell as the temporary host-side lfs user
+  enter-lfs            Open a login shell as the temporary host-side lfs user (manual use)
+  build-chapter5       Automatically build all official LFS Chapter 5 packages as lfs
+  build-chapter6       Automatically build all official LFS Chapter 6 packages as lfs
   check-toolchain      Check Chapter 6 outputs before entering chroot
   chroot               Enter LFS chroot with virtual filesystems mounted
   check-final          Check that Chapter 8 final system is actually installed
@@ -54,16 +56,17 @@ Typical sequence:
   ./setup.sh disk-prepare /dev/sdb      # DESTRUCTIVE: erases the selected disk
   ./setup.sh sources
   ./setup.sh prepare
-  ./setup.sh enter-lfs                 # build Chapters 5 and 6 as user lfs
+  ./setup.sh build-chapter5            # script runs the build as unprivileged lfs
+  ./setup.sh build-chapter6            # script runs the build as unprivileged lfs
   ./setup.sh check-toolchain
   ./setup.sh chroot                    # complete Chapters 7 and 8 inside this shell
   ./setup.sh check-final
   ./setup.sh finalize
   ./setup.sh umount
 
-IMPORTANT: This helper does NOT automate the hundreds of package build commands.
-Follow the official LFS 13.1-systemd book for Chapters 5-9. Never run the old
-setup(3).sh as a shell script; it is a mixed notes/commands document.
+Chapters 5 and 6 are automated from the official LFS 13.1-systemd instructions.
+Chapters 7-9 still require the official book's package-by-package procedures.
+Never run the old setup(3).sh as a shell script; it is a mixed notes/commands document.
 USAGE
 }
 
@@ -233,6 +236,7 @@ prepare() {
   getent group lfs >/dev/null || groupadd lfs
   id lfs >/dev/null 2>&1 || useradd -s /bin/bash -g lfs -m -k /dev/null lfs
   chown -R lfs:lfs "$LFS/usr" "$LFS/var" "$LFS/etc" "$LFS/tools"
+  install -d -m 0755 -o lfs -g lfs "$LFS/.ft-linux-build-state" "$LFS/logs"
   [[ ! -d "$LFS/lib64" ]] || chown -R lfs:lfs "$LFS/lib64"
   install -d -m 0755 -o lfs -g lfs /home/lfs
   cat > /home/lfs/.bash_profile <<'PROFILE'
@@ -263,6 +267,34 @@ enter_lfs() {
   mountpoint -q "$LFS" || fail "$LFS is not mounted."
   info 'You are entering the temporary HOST user lfs. This user is not the final LFS login.'
   exec su - lfs
+}
+
+run_lfs_build() {
+  need_root
+  need_cmd runuser
+  check_arch
+  require_lfs_mount
+  id lfs >/dev/null 2>&1 || fail 'Run ./setup.sh prepare first to create the temporary lfs account.'
+  [[ -d "$LFS/sources" ]] || fail 'LFS sources directory is missing. Run ./setup.sh sources first.'
+  [[ -w "$LFS/sources" ]] || fail "$LFS/sources is not writable. Re-run ./setup.sh prepare."
+  install -d -m 0755 -o lfs -g lfs "$LFS/.ft-linux-build-state" "$LFS/logs"
+  local stage="$1" target="$(uname -m)-lfs-linux-gnu"
+  [[ "$stage" == chapter5 || "$stage" == chapter6 ]] || fail 'Internal error: invalid build stage.'
+  [[ -x "$SCRIPT_DIR/scripts/build-lfs-stage.sh" ]] || fail "Missing build worker: $SCRIPT_DIR/scripts/build-lfs-stage.sh"
+  if [[ "$stage" == chapter6 ]]; then
+    [[ -x "$LFS/tools/bin/$target-gcc" ]] || fail 'Chapter 5 cross GCC is missing. Run ./setup.sh build-chapter5 first.'
+    [[ -f "$LFS/usr/lib/libc.so.6" ]] || fail 'Chapter 5 Glibc is missing. Run ./setup.sh build-chapter5 first.'
+  fi
+  info "Starting official LFS $stage build as the unprivileged host-side lfs account."
+  info "Parallel jobs: $JOBS. Build logs will be saved under $LFS/logs/ once the worker starts."
+  runuser -u lfs -- env \
+    HOME=/home/lfs USER=lfs LOGNAME=lfs \
+    LFS="$LFS" LFS_TGT="$target" JOBS="$JOBS" \
+    PATH="$LFS/tools/bin:/usr/bin:/bin" \
+    CONFIG_SITE="$LFS/usr/share/config.site" LC_ALL=POSIX \
+    MAKEFLAGS="-j$JOBS" \
+    "$SCRIPT_DIR/scripts/build-lfs-stage.sh" "$stage"
+  info "$stage completed successfully."
 }
 
 check_toolchain() {
@@ -463,6 +495,8 @@ case "$cmd" in
   sources) sources ;;
   prepare) prepare ;;
   enter-lfs) enter_lfs ;;
+  build-chapter5) run_lfs_build chapter5 ;;
+  build-chapter6) run_lfs_build chapter6 ;;
   check-toolchain) check_toolchain ;;
   chroot) enter_chroot ;;
   check-final) check_final ;;

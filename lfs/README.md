@@ -11,12 +11,15 @@ This package reorganizes the supplied `setup(3).sh` notes into a safe, repeatabl
 - an MBR/BIOS partition layout and mounting it at `/lfs`;
 - downloading and MD5-checking the official LFS 13.1-systemd source set;
 - creating the temporary host-side `lfs` account and its build environment;
+- automatically building all official LFS 13.1-systemd Chapter 5 packages as `lfs` (Binutils pass 1, GCC pass 1, Linux API headers, Glibc, and Libstdc++);
+- automatically building all official LFS 13.1-systemd Chapter 6 packages as `lfs` (M4 through GCC pass 2);
+- recording per-package completion markers and build logs so a failed stage can be resumed without rebuilding packages already completed;
 - checking the Chapter 6 toolchain before chroot;
 - entering chroot with `/dev`, `/proc`, `/sys`, and `/run` mounted and reliably cleaning them up;
 - checking that the final Chapter 8 system is installed;
 - final `/etc/fstab`, network, hostname and locale setup, kernel compilation, GRUB installation, and creation of the permanent LFS login **inside the target LFS system**.
 
-It does **not** automatically compile every package in Chapters 5-8. The supplied `setup(3).sh` is a mixed collection of notes, commands, explanations and incomplete sections, not an executable build script. Chapter 8 in that file is only a package list, not the package build instructions. Build each package by following the matching official LFS 13.1-systemd chapter. This is intentional: silently claiming that the package list builds a complete OS would be misleading and would reproduce the problem you encountered.
+It automatically compiles Chapters 5 and 6 from the official LFS 13.1-systemd instructions. Chapters 7-9 remain book-guided: the supplied `setup(3).sh` contains incomplete material there, and Chapter 8 in that file is only a package list, not the package build instructions. Follow the matching official LFS book for those later chapters. The automation does not claim to build the complete OS by itself.
 
 ## Target layout
 
@@ -106,42 +109,38 @@ passwd lfs
 
 The `lfs` account is a temporary, unprivileged **account on the Ubuntu build VM**. It is only for Chapters 5 and 6. It is not the final LFS login and it must not be given sudo privileges.
 
-Enter it:
+You do not need to enter the `lfs` shell manually for the automated build. The setup script launches the build worker as the unprivileged `lfs` account itself. You can still enter it with `./setup.sh enter-lfs` if you want to inspect the environment manually, but exit back to the root shell before starting the automated stages.
+
+Check the environment manually if needed:
 
 ```bash
-./setup.sh enter-lfs
-```
-
-Check its environment:
-
-```bash
+su - lfs
 echo "$LFS"
 echo "$LFS_TGT"
 echo "$MAKEFLAGS"
+exit
 ```
 
 Expected values resemble `/lfs`, `x86_64-lfs-linux-gnu`, and `-jN`.
 
-## 5. Build Chapters 5 and 6 as `lfs`
+## 5. Automatically build Chapters 5 and 6
 
-Use the official book's exact package instructions and versions. The build directory is `/lfs/sources`.
-
-Official book: <https://www.linuxfromscratch.org/lfs/view/13.1-systemd/index.html>
-
-- Chapter 5: cross-toolchain.
-- Chapter 6: cross-compiling temporary tools.
-
-Return to the root shell after finishing the temporary toolchain:
+Run these commands from the same **root shell** where `DISK_DEVICE` is exported. Do not run them as `lfs` and do not use `sudo` from the `lfs` account:
 
 ```bash
-exit
-```
-
-Check the expected outputs:
-
-```bash
+./setup.sh build-chapter5
+./setup.sh build-chapter6
 ./setup.sh check-toolchain
 ```
+
+The script performs the official LFS 13.1-systemd package steps in order. It runs the compilers and installs as the unprivileged host-side `lfs` account, not as root. The build logs are saved under `/lfs/logs/`, and completed package markers are saved under `/lfs/.ft-linux-build-state/`. If a package fails, the stage stops and reports the log location. Fix the cause, then rerun the same command. Packages with completion markers are skipped.
+
+The two automated stages cover:
+
+- **Chapter 5:** Binutils pass 1, GCC pass 1, Linux API headers, Glibc and its toolchain sanity checks, and Libstdc++.
+- **Chapter 6:** M4, Ncurses, Bash, Coreutils, Diffutils, File, Findutils, Gawk, Grep, Gzip, Make, Patch, Sed, Tar, Xz, Binutils pass 2, and GCC pass 2.
+
+Official instructions used: <https://www.linuxfromscratch.org/lfs/view/13.1-systemd/chapter05/chapter05.html> and <https://www.linuxfromscratch.org/lfs/view/13.1-systemd/chapter06/chapter06.html>.
 
 If this fails, do not proceed. In particular, `/lfs/usr/bin/env` is installed by the Chapter 6 Coreutils build. If it is absent, Chapter 6 is incomplete or was installed to a different `$LFS` path.
 
