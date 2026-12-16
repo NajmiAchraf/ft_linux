@@ -1,209 +1,246 @@
 #!/usr/bin/env bash
+# ft_linux helper for an x86_64 VirtualBox guest, based on LFS 13.1-systemd.
+# This script manages the host, target disk, chroot entry, checks and final boot setup.
+# The package-by-package build remains governed by the official LFS book.
 set -Eeuo pipefail
 
-# ==============================================================================
-# Configuration (override via environment variables before running)
-# ==============================================================================
-export LOGIN="${LOGIN:-anajmi}"
-export LFS="${LFS:-/lfs}"
-export LFS_VERSION="${LFS_VERSION:-13.1}"
-export KVER="${KVER:-7.1.8}"
-export DISK_DEVICE="${DISK_DEVICE:-/dev/sdb}"
+LFS="${LFS:-/lfs}"
+DISK_DEVICE="${DISK_DEVICE:-/dev/sdb}"
+LOGIN="${LOGIN:-anajmi}"
+HOSTNAME_LFS="${HOSTNAME_LFS:-anajmi}"
+KVER="${KVER:-7.1.8}"
+JOBS="${JOBS:-$(nproc 2>/dev/null || echo 2)}"
+TERM_LFS="${TERM:-linux}"
 
-# Support /dev/nvme*n*p1 vs /dev/sdX1 or /dev/vdb1
-if [[ "$DISK_DEVICE" =~ nvme|mmcblk|loop ]]; then
-  _PSEP="p"
-else
-  _PSEP=""
-fi
-export BOOT_PART="${BOOT_PART:-${DISK_DEVICE}${_PSEP}1}"
-export SWAP_PART="${SWAP_PART:-${DISK_DEVICE}${_PSEP}2}"
-export ROOT_PART="${ROOT_PART:-${DISK_DEVICE}${_PSEP}3}"
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+info() { printf '\n==> %s\n' "$*"; }
+need_root() { [[ ${EUID} -eq 0 ]] || fail "Run this command as root (sudo -i), not as user lfs."; }
+need_cmd() { command -v "$1" >/dev/null 2>&1 || fail "Required command not found: $1. Run: ./setup.sh host-deps"; }
 
-export LFS_TGT="${LFS_TGT:-$(uname -m)-lfs-linux-gnu}"
-export JOBS="${JOBS:-$(nproc)}"
-export MAKEFLAGS="${MAKEFLAGS:--j${JOBS}}"
-export TESTSUITEFLAGS="${TESTSUITEFLAGS:--j${JOBS}}"
-export MENUCONFIG="${MENUCONFIG:-0}"
+usage() {
+cat <<USAGE
+ft_linux LFS 13.1-systemd helper (VirtualBox x86_64)
 
-STATE_DIR="${STATE_DIR:-${PWD}/.lfs_state}"
-LOG_DIR="${LOG_DIR:-${PWD}/logs}"
-LFS_ARCHIVE="${LFS_ARCHIVE:-${PWD}/lfs-final-system-${LFS_VERSION}.tar.xz}"
-DISK_MNT="/mnt/ft_linux_target"
+Configuration defaults (override with environment variables):
+  LFS=/lfs                 LFS build/target root (must be the second disk root partition)
+  DISK_DEVICE=/dev/sdb     second VirtualBox disk (verify with lsblk!)
+  LOGIN=anajmi             final LFS login created inside the target system
+  HOSTNAME_LFS=anajmi      target hostname
+  KVER=7.1.8               Linux kernel source version
+  JOBS=$(nproc 2>/dev/null || echo 2)                   parallel build jobs
 
-mkdir -p "$STATE_DIR" "$LOG_DIR"
+Commands:
+  help                 Show this help
+  host-check           Check architecture and host prerequisites
+  host-deps            Install Ubuntu/Debian host build and disk tools
+  disk-list            Show disks and mount points; identify the extra VDI
+  disk-prepare DEVICE  ERASE DEVICE, create MBR + /boot + swap + root, mount at LFS
+  mount [DEVICE]       Mount existing target partitions at LFS and enable swap
+  umount               Unmount LFS virtual filesystems, boot, swap and root safely
+  sources              Download official LFS 13.1-systemd sources and verify MD5
+  prepare              Create LFS directories and the temporary host-side lfs user
+  enter-lfs            Open a login shell as the temporary host-side lfs user
+  check-toolchain      Check Chapter 6 outputs before entering chroot
+  chroot               Enter LFS chroot with virtual filesystems mounted
+  check-final          Check that Chapter 8 final system is actually installed
+  finalize             Build kernel, write fstab/network config, install GRUB,
+                       then create the permanent LOGIN inside the LFS system
 
-# ==============================================================================
-# Helpers & Traps
-# ==============================================================================
-log()  { printf '\n[%s] ==> %s\n' "$(date '+%H:%M:%S')" "$*"; }
-warn() { printf '[%s] WARN: %s\n' "$(date '+%H:%M:%S')" "$*" >&2; }
-die()  { printf '[%s] ERROR: %s\n' "$(date '+%H:%M:%S')" "$*" >&2; exit 1; }
+Typical sequence:
+  sudo -i
+  ./setup.sh host-check
+  ./setup.sh host-deps
+  ./setup.sh disk-list
+  ./setup.sh disk-prepare /dev/sdb      # DESTRUCTIVE: erases the selected disk
+  ./setup.sh sources
+  ./setup.sh prepare
+  ./setup.sh enter-lfs                 # build Chapters 5 and 6 as user lfs
+  ./setup.sh check-toolchain
+  ./setup.sh chroot                    # complete Chapters 7 and 8 inside this shell
+  ./setup.sh check-final
+  ./setup.sh finalize
+  ./setup.sh umount
 
-require_root() {
-  [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "This step requires root privileges."
+IMPORTANT: This helper does NOT automate the hundreds of package build commands.
+Follow the official LFS 13.1-systemd book for Chapters 5-9. Never run the old
+setup(3).sh as a shell script; it is a mixed notes/commands document.
+USAGE
 }
 
-validate_login() {
-  [[ "$LOGIN" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "Invalid LOGIN='$LOGIN' (must be lowercase Linux username)."
+check_arch() {
+  [[ "$(uname -m)" == x86_64 ]] || fail "This helper targets x86_64 VirtualBox guests. Detected: $(uname -m). The supplied README_aceyzz.md is ARM64/SysV and is not directly compatible."
 }
 
-mark_done() {
-  touch "${STATE_DIR}/$1.done"
-}
-
-is_done() {
-  [[ -f "${STATE_DIR}/$1.done" ]]
-}
-
-reset_step() {
-  local step="$1"
-  rm -f "${STATE_DIR}/${step}.done"
-  log "Cleared state marker for '$step'."
-}
-
-mount_vfs() {
-  require_root
-  mkdir -pv "$LFS"/{dev,proc,sys,run}
-  mountpoint -q "$LFS/dev"     || mount -v --bind /dev "$LFS/dev"
-  mountpoint -q "$LFS/dev/pts" || mount -vt devpts devpts -o gid=5,mode=0620 "$LFS/dev/pts"
-  mountpoint -q "$LFS/proc"    || mount -vt proc proc "$LFS/proc"
-  mountpoint -q "$LFS/sys"     || mount -vt sysfs sysfs "$LFS/sys"
-  mountpoint -q "$LFS/run"     || mount -vt tmpfs tmpfs "$LFS/run"
-
-  if [ -h "$LFS/dev/shm" ]; then
-    install -v -d -m 1777 "$LFS$(realpath /dev/shm)"
-  else
-    mountpoint -q "$LFS/dev/shm" || mount -vt tmpfs -o nosuid,nodev tmpfs "$LFS/dev/shm"
-  fi
-}
-
-umount_vfs() {
-  set +e
-  mountpoint -q "$LFS/dev/shm" && umount -l "$LFS/dev/shm"
-  mountpoint -q "$LFS/dev/pts" && umount -l "$LFS/dev/pts"
-  for d in sys proc run dev; do
-    mountpoint -q "$LFS/$d" && umount -l "$LFS/$d"
+host_check() {
+  check_arch
+  local missing=() c
+  for c in bash gcc g++ make ld as awk bison diff find grep gzip m4 patch perl python3 sed tar makeinfo xz wget md5sum chroot mount umount lsblk blkid parted mkfs.ext4 mkswap swapon; do
+    command -v "$c" >/dev/null 2>&1 || missing+=("$c")
   done
-  set -e
-}
-
-cleanup_all_mounts() {
-  set +e
-  if mountpoint -q "$DISK_MNT/boot"; then
-    umount -l "$DISK_MNT/boot"
+  printf 'Architecture: %s\n' "$(uname -m)"
+  printf 'Kernel: %s\n' "$(uname -r)"
+  printf 'Compiler: %s\n' "$(gcc -dumpmachine 2>/dev/null || echo unavailable)"
+  printf 'LFS target triplet: %s-lfs-linux-gnu\n' "$(uname -m)"
+  if ((${#missing[@]})); then
+    printf 'Missing commands: %s\n' "${missing[*]}"
+    printf 'Run: ./setup.sh host-deps\n'
+    return 1
   fi
-  if mountpoint -q "$DISK_MNT"; then
-    umount -l "$DISK_MNT"
-  fi
-  umount_vfs
-  set -e
+  echo 'Host command check: OK (still compare versions with the official LFS host requirements).'
+  if [[ -e /bin/sh ]]; then printf '/bin/sh -> %s (left unchanged by this helper)\n' "$(readlink -f /bin/sh)"; fi
 }
 
-run_in_chroot() {
-  mount_vfs
-  chroot "$LFS" /usr/bin/env -i \
-    HOME=/root \
-    TERM="${TERM:-linux}" \
-    PS1='(lfs chroot) \u:\w\$ ' \
-    PATH=/usr/bin:/usr/sbin \
-    LOGIN="$LOGIN" \
-    KVER="$KVER" \
-    LFS_VERSION="$LFS_VERSION" \
-    MAKEFLAGS="-j${JOBS}" \
-    TESTSUITEFLAGS="-j${JOBS}" \
-    /bin/bash --login "$@"
-}
-
-# ==============================================================================
-# Chapter 2: Host Preparation
-# ==============================================================================
-step_host_prep() {
-  require_root
-  log "Chapter 2: Preparing Host System"
-
+host_deps() {
+  need_root
+  [[ -r /etc/os-release ]] || fail 'Cannot identify host distribution.'
+  . /etc/os-release
+  [[ "${ID:-}" == ubuntu || "${ID_LIKE:-}" == *debian* || "${ID:-}" == debian ]] || fail 'host-deps supports Ubuntu/Debian apt systems only.'
   apt-get update
-  apt-get install -y --no-install-recommends \
-    binutils coreutils bison gcc gawk make g++ patch python3 \
-    texinfo xz-utils diffutils findutils grep gzip wget vim \
-    ca-certificates fdisk e2fsprogs util-linux tar
-
-  if [[ "$(readlink -f /bin/sh || true)" != "/bin/bash" ]]; then
-    ln -sfv /bin/bash /bin/sh
-  fi
-
-  if [[ -f ./version-check.sh ]]; then
-    bash ./version-check.sh || warn "version-check.sh reported a warning; review output above."
-  fi
-
-  uname -a
-  mark_done "host-prep"
+  DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    bash binutils bison coreutils diffutils findutils gawk gcc g++ grep gzip m4 make patch perl python3 \
+    sed tar texinfo xz-utils wget ca-certificates file bc \
+    util-linux e2fsprogs parted rsync
+  info 'Host packages installed. No host /bin/sh symlink or bootloader was changed.'
 }
 
-# ==============================================================================
-# Chapter 3: Sources & Patches
-# ==============================================================================
-step_sources() {
-  require_root
-  log "Chapter 3: Downloading & Verifying LFS ${LFS_VERSION}-systemd Sources"
-
-  mkdir -pv "$LFS" "$LFS/sources"
-  chmod -v a+wt "$LFS/sources"
-
-  local workdir
-  workdir="$(mktemp -d)"
-  pushd "$workdir" >/dev/null
-
-  wget -c "https://www.linuxfromscratch.org/lfs/view/${LFS_VERSION}-systemd/wget-list-systemd"
-  wget -c "https://www.linuxfromscratch.org/lfs/view/${LFS_VERSION}-systemd/md5sums"
-  wget --input-file=wget-list-systemd --continue --directory-prefix="$LFS/sources"
-
-  cp -f md5sums "$LFS/sources/md5sums"
-  pushd "$LFS/sources" >/dev/null
-    md5sum -c md5sums
-  popd >/dev/null
-
-  popd >/dev/null
-  rm -rf "$workdir"
-  mark_done "sources"
+disk_list() {
+  need_cmd lsblk
+  lsblk -e7 -o NAME,PATH,SIZE,TYPE,FSTYPE,PARTTYPE,MOUNTPOINTS,MODEL
+  printf '\nRoot filesystem source: '
+  findmnt -no SOURCE /
+  printf '\nChoose the additional VirtualBox VDI by its size/model. Do not guess /dev/sdb.\n'
 }
 
-# ==============================================================================
-# Chapter 4: Layout, lfs User & Environment
-# ==============================================================================
-step_prepare_lfs() {
-  require_root
-  log "Chapter 4: Preparing LFS Directory Tree & 'lfs' User Environment"
+partition_nodes() {
+  local disk="$1"
+  mapfile -t PARTS < <(lsblk -lnpo NAME,TYPE "$disk" | awk '$2 == "part" {print $1}')
+  ((${#PARTS[@]} >= 3)) || fail "Expected three partitions on $disk; found ${#PARTS[@]}. Run disk-prepare first."
+  BOOT_PART="${PARTS[0]}"; SWAP_PART="${PARTS[1]}"; ROOT_PART="${PARTS[2]}"
+}
 
-  mkdir -pv "$LFS"/{etc,var} "$LFS"/usr/{bin,lib,sbin}
-  for i in bin lib sbin; do
-    [[ -L "$LFS/$i" ]] || ln -sv "usr/$i" "$LFS/$i"
+require_lfs_mount() {
+  mountpoint -q "$LFS" || fail "$LFS is not a mounted LFS partition. Run disk-prepare or mount first."
+  [[ -b "$DISK_DEVICE" ]] || fail "Set DISK_DEVICE to the target VirtualBox disk (for example: export DISK_DEVICE=/dev/sdb)."
+  local source parent
+  source="$(findmnt -no SOURCE "$LFS")"
+  [[ -b "$source" ]] || fail "$LFS is not mounted directly from a block-device partition (source: $source)."
+  parent="$(lsblk -dnro PKNAME "$source")"
+  [[ "$parent" == "${DISK_DEVICE##*/}" ]] || fail "$LFS is mounted from $source, not from target disk $DISK_DEVICE. Refusing to build on the host filesystem."
+}
+
+assert_safe_disk() {
+  local disk="$1" root_src root_parent
+  [[ "$disk" == /dev/* ]] || fail 'Disk path must start with /dev/.'
+  [[ -b "$disk" ]] || fail "$disk is not a block device. Attach a second VirtualBox virtual disk first."
+  [[ "$(lsblk -dnro TYPE "$disk")" == disk ]] || fail "$disk is not a whole disk. Pass e.g. /dev/sdb, not a partition."
+  root_src="$(findmnt -no SOURCE / | sed 's/\[.*$//')"
+  if [[ -b "$root_src" ]]; then
+    while read -r root_parent; do
+      [[ "$root_parent" != "$disk" ]] || fail "SAFETY STOP: $disk contains the running host root filesystem."
+    done < <(lsblk -s -nrpo NAME "$root_src")
+  fi
+  if lsblk -nrpo MOUNTPOINTS "$disk" | grep -q '[^[:space:]]'; then
+    fail "$disk or one of its partitions is mounted. Unmount it before preparing it."
+  fi
+}
+
+disk_prepare() {
+  need_root; need_cmd parted; need_cmd mkfs.ext4; need_cmd mkswap; need_cmd partprobe
+  local disk="${1:-}"
+  [[ -n "$disk" ]] || fail 'Usage: ./setup.sh disk-prepare /dev/sdX'
+  assert_safe_disk "$disk"
+  [[ ! -e "$LFS" ]] || { [[ -d "$LFS" ]] || fail "$LFS exists and is not a directory."; [[ -z "$(find "$LFS" -mindepth 1 -maxdepth 1 -print -quit)" ]] || fail "$LFS is non-empty. Refusing to hide or overwrite existing data. Choose a clean LFS path or back up its contents first."; }
+  printf '\nTHIS WILL ERASE ALL PARTITIONS AND DATA ON %s (%s).\n' "$disk" "$(lsblk -dnro SIZE,MODEL "$disk")"
+  read -r -p "Type exactly 'ERASE $disk' to continue: " answer
+  [[ "$answer" == "ERASE $disk" ]] || fail 'Disk preparation cancelled.'
+  parted -s "$disk" mklabel msdos
+  parted -s "$disk" mkpart primary ext4 1MiB 1025MiB
+  parted -s "$disk" set 1 boot on
+  parted -s "$disk" mkpart primary linux-swap 1025MiB 3073MiB
+  parted -s "$disk" mkpart primary ext4 3073MiB 100%
+  partprobe "$disk"
+  udevadm settle 2>/dev/null || true
+  sleep 1
+  partition_nodes "$disk"
+  mkfs.ext4 -F -L LFSBOOT "$BOOT_PART"
+  mkswap -L LFSSWAP "$SWAP_PART"
+  mkfs.ext4 -F -L LFSROOT "$ROOT_PART"
+  DISK_DEVICE="$disk"; export DISK_DEVICE
+  mkdir -p "$LFS"
+  mount "$ROOT_PART" "$LFS"
+  mkdir -p "$LFS/boot"
+  mount "$BOOT_PART" "$LFS/boot"
+  swapon "$SWAP_PART"
+  info "Disk ready: $BOOT_PART=/boot, $SWAP_PART=swap, $ROOT_PART=/"
+  lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS "$disk"
+}
+
+mount_lfs() {
+  need_root; need_cmd mount; need_cmd swapon
+  local disk="${1:-$DISK_DEVICE}"
+  [[ -b "$disk" ]] || fail "Disk not found: $disk"
+  partition_nodes "$disk"
+  [[ "$(blkid -o value -s TYPE "${PARTS[0]}")" == ext4 ]] || fail "${PARTS[0]} must be ext4 (boot)."
+  [[ "$(blkid -o value -s TYPE "${PARTS[1]}")" == swap ]] || fail "${PARTS[1]} must be swap."
+  [[ "$(blkid -o value -s TYPE "${PARTS[2]}")" == ext4 ]] || fail "${PARTS[2]} must be ext4 (root)."
+  [[ "$(lsblk -dnro PTTYPE "$disk")" == dos ]] || fail "$disk must use an MBR/DOS partition table for this BIOS workflow."
+  mkdir -p "$LFS" "$LFS/boot"
+  mountpoint -q "$LFS" || mount "$ROOT_PART" "$LFS"
+  mountpoint -q "$LFS/boot" || mount "$BOOT_PART" "$LFS/boot"
+  if ! swapon --show=NAME --noheadings | grep -Fxq "$SWAP_PART"; then swapon "$SWAP_PART"; fi
+  DISK_DEVICE="$disk"; export DISK_DEVICE
+  info "Mounted LFS at $LFS and boot at $LFS/boot."
+  lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS "$disk"
+}
+
+umount_lfs() {
+  need_root
+  local p
+  for p in "$LFS/run" "$LFS/sys" "$LFS/proc" "$LFS/dev"; do
+    if mountpoint -q "$p"; then umount -R "$p"; fi
   done
-
-  case "$(uname -m)" in
-    x86_64) mkdir -pv "$LFS/lib64" ;;
-  esac
-
-  mkdir -pv "$LFS/tools" "$LFS/usr/share"
-
-  getent group lfs >/dev/null || groupadd lfs
-  if ! id -u lfs >/dev/null 2>&1; then
-    useradd -s /bin/bash -g lfs -m -k /dev/null lfs
+  if mountpoint -q "$LFS/boot"; then umount "$LFS/boot"; fi
+  if mountpoint -q "$LFS"; then umount "$LFS"; fi
+  if [[ -b "$DISK_DEVICE" ]]; then
+    local parts=(); mapfile -t parts < <(lsblk -lnpo NAME,TYPE "$DISK_DEVICE" | awk '$2=="part"{print $1}')
+    if ((${#parts[@]} >= 2)); then swapoff "${parts[1]}" 2>/dev/null || true; fi
   fi
+  info 'LFS mount points have been unmounted.'
+}
 
-  chown -v lfs "$LFS"/{usr{,/*},var,etc,tools}
-  case "$(uname -m)" in
-    x86_64) chown -v lfs "$LFS/lib64" ;;
-  esac
+sources() {
+  need_root; need_cmd wget; need_cmd md5sum
+  check_arch
+  require_lfs_mount
+  mkdir -p "$LFS/sources"
+  chmod a+wt "$LFS/sources"
+  wget -O "$LFS/wget-list-systemd" 'https://www.linuxfromscratch.org/lfs/view/13.1-systemd/wget-list-systemd'
+  wget -O "$LFS/md5sums" 'https://www.linuxfromscratch.org/lfs/view/13.1-systemd/md5sums'
+  wget --input-file="$LFS/wget-list-systemd" --continue --directory-prefix="$LFS/sources"
+  (cd "$LFS/sources" && md5sum -c "$LFS/md5sums")
+  info 'Official LFS source archives downloaded and checksummed.'
+}
 
-  cat > /home/lfs/.bash_profile << "EOF"
-exec env -i HOME=$HOME TERM=$TERM PS1='\u:\w\$ ' /bin/bash
-EOF
-
-  cat > /home/lfs/.bashrc << EOF
+prepare() {
+  need_root
+  require_lfs_mount
+  mkdir -p "$LFS/sources" "$LFS/tools" "$LFS/etc" "$LFS/var" "$LFS/usr/bin" "$LFS/usr/lib" "$LFS/usr/sbin"
+  for d in bin lib sbin; do
+    if [[ ! -e "$LFS/$d" && ! -L "$LFS/$d" ]]; then ln -s "usr/$d" "$LFS/$d"; fi
+  done
+  [[ "$(uname -m)" != x86_64 ]] || mkdir -p "$LFS/lib64"
+  getent group lfs >/dev/null || groupadd lfs
+  id lfs >/dev/null 2>&1 || useradd -s /bin/bash -g lfs -m -k /dev/null lfs
+  chown -R lfs:lfs "$LFS/usr" "$LFS/var" "$LFS/etc" "$LFS/tools"
+  [[ ! -d "$LFS/lib64" ]] || chown -R lfs:lfs "$LFS/lib64"
+  install -d -m 0755 -o lfs -g lfs /home/lfs
+  cat > /home/lfs/.bash_profile <<'PROFILE'
+exec env -i HOME="$HOME" TERM="${TERM:-linux}" PS1='\u:\w\$ ' /bin/bash
+PROFILE
+  cat > /home/lfs/.bashrc <<RC
 set +h
 umask 022
-LFS=${LFS}
+LFS='$LFS'
 LC_ALL=POSIX
 LFS_TGT=\$(uname -m)-lfs-linux-gnu
 PATH=/usr/bin
@@ -211,763 +248,180 @@ if [ ! -L /bin ]; then PATH=/bin:\$PATH; fi
 PATH=\$LFS/tools/bin:\$PATH
 CONFIG_SITE=\$LFS/usr/share/config.site
 export LFS LC_ALL LFS_TGT PATH CONFIG_SITE
-export MAKEFLAGS=-j${JOBS}
-export LFS_VERSION=${LFS_VERSION}
-EOF
-
-  chown -R lfs:lfs /home/lfs
-  mark_done "prepare-lfs"
+export MAKEFLAGS=-j$JOBS
+export LFS_VERSION=13.1
+RC
+  chown lfs:lfs /home/lfs/.bash_profile /home/lfs/.bashrc
+  chmod 0644 /home/lfs/.bash_profile /home/lfs/.bashrc
+  info "LFS directories and host-side lfs user prepared. Set the lfs password with: passwd lfs"
 }
 
-# ==============================================================================
-# Chapter 5: Cross-Toolchain (runs as user 'lfs')
-# ==============================================================================
-step_ch5() {
-  require_root
-  log "Chapter 5: Cross-Toolchain (running as user 'lfs')"
-
-  local lfs_script
-  lfs_script=$(cat << 'LFSEOF'
-set -Eeuo pipefail
-source ~/.bashrc
-cd "$LFS/sources"
-
-run_pkg() {
-  local tarball="$1"
-  local body="$2"
-  local src_dir
-  rm -rf /tmp/lfs_build && mkdir -p /tmp/lfs_build
-  tar -xf "$LFS/sources/$tarball" -C /tmp/lfs_build
-  src_dir="$(find /tmp/lfs_build -mindepth 1 -maxdepth 1 -type d | head -n1)"
-  [[ -n "$src_dir" ]] || { echo "Failed to extract $tarball"; exit 1; }
-  (
-    cd "$src_dir"
-    eval "$body"
-  )
-  rm -rf /tmp/lfs_build
+enter_lfs() {
+  need_root
+  id lfs >/dev/null 2>&1 || fail 'Run ./setup.sh prepare first.'
+  mountpoint -q "$LFS" || fail "$LFS is not mounted."
+  info 'You are entering the temporary HOST user lfs. This user is not the final LFS login.'
+  exec su - lfs
 }
 
-# 5.2 Binutils - Pass 1
-run_pkg "binutils-"*.tar.xz '
-  mkdir -v build && cd build
-  ../configure --prefix=$LFS/tools \
-               --with-sysroot=$LFS \
-               --target=$LFS_TGT \
-               --disable-nls \
-               --enable-gprofng=no \
-               --disable-werror \
-               --enable-default-hash-style=gnu
-  make
-  make install
-'
-
-# 5.3 GCC - Pass 1
-run_pkg "gcc-"*.tar.xz '
-  tar -xf "$LFS/sources/"mpfr-*.tar.xz -C . && mv -v mpfr-* mpfr
-  tar -xf "$LFS/sources/"gmp-*.tar.xz  -C . && mv -v gmp-*  gmp
-  tar -xf "$LFS/sources/"mpc-*.tar.gz  -C . && mv -v mpc-*  mpc
-
-  case $(uname -m) in
-    x86_64)
-      sed -e "/m64=/s/lib64/lib/" -i.orig gcc/config/i386/t-linux64
-    ;;
-  esac
-
-  mkdir -v build && cd build
-  ../configure --target=$LFS_TGT \
-               --prefix=$LFS/tools \
-               --with-glibc-version=2.44 \
-               --with-sysroot=$LFS \
-               --with-newlib \
-               --without-headers \
-               --enable-default-pie \
-               --enable-default-ssp \
-               --disable-nls \
-               --disable-shared \
-               --disable-multilib \
-               --disable-threads \
-               --disable-libatomic \
-               --disable-libgomp \
-               --disable-libquadmath \
-               --disable-libssp \
-               --disable-libvtv \
-               --disable-libstdcxx \
-               --enable-languages=c,c++
-  make
-  make install
-
-  cd ..
-  cat gcc/limitx.h gcc/glimits.h gcc/limity.h > \
-    `dirname $($LFS_TGT-gcc -print-libgcc-file-name)`/include/limits.h
-'
-
-# 5.4 Linux API Headers
-run_pkg "linux-"*.tar.xz '
-  make mrproper
-  make headers
-  find usr/include -type f ! -name "*.h" -delete
-  cp -rv usr/include $LFS/usr
-'
-
-# 5.5 Glibc
-run_pkg "glibc-"*.tar.xz '
-  case $(uname -m) in
-    i?86)   ln -sfv ld-linux.so.2 $LFS/lib/ld-lsb.so.3 ;;
-    x86_64) ln -sfv ../lib/ld-linux-x86-64.so.2 $LFS/lib64
-            ln -sfv ../lib/ld-linux-x86-64.so.2 $LFS/lib64/ld-lsb-x86-64.so.3 ;;
-  esac
-
-  patch -Np1 -i "$LFS/sources/"glibc-*-fhs-1.patch
-
-  mkdir -v build && cd build
-  echo "rootsbindir=/usr/sbin" > configparms
-  ../configure --prefix=/usr \
-               --host=$LFS_TGT \
-               --build=$(../scripts/config.guess) \
-               --enable-kernel=5.4 \
-               --with-headers=$LFS/usr/include \
-               --disable-nscd \
-               libc_cv_slibdir=/usr/lib
-  make
-  make DESTDIR=$LFS install
-
-  sed "/RTLDLIST=/s@/usr@@g" -i $LFS/usr/bin/ldd
-
-  echo "int main(){}" | $LFS_TGT-gcc -xc -
-  readelf -l a.out | grep ld-linux
-  rm -v a.out
-'
-
-# 5.6 Libstdc++ from GCC
-run_pkg "gcc-"*.tar.xz '
-  mkdir -v build && cd build
-  ../libstdc++-v3/configure --host=$LFS_TGT \
-                            --build=$(../config.guess) \
-                            --prefix=/usr \
-                            --disable-multilib \
-                            --disable-nls \
-                            --disable-libstdcxx-pch \
-                            --with-gxx-include-dir=/tools/$LFS_TGT/include/c++/16.2.0
-  make
-  make DESTDIR=$LFS install
-  rm -v $LFS/usr/lib/lib{stdc++{,exp,fs},supc++}.la
-'
-LFSEOF
-)
-
-  su - lfs -c "$lfs_script"
-  mark_done "ch5"
+check_toolchain() {
+  check_arch
+  require_lfs_mount
+  local failed=0 p
+  for p in "$LFS/tools/bin/$(uname -m)-lfs-linux-gnu-gcc" "$LFS/usr/bin/env" "$LFS/usr/bin/bash" "$LFS/usr/lib/libc.so.6"; do
+    if [[ -e "$p" ]]; then printf 'OK   %s\n' "$p"; else printf 'MISS %s\n' "$p"; failed=1; fi
+  done
+  [[ $failed -eq 0 ]] || fail 'Chapter 6 toolchain is incomplete. Do not enter chroot or run finalization yet.'
+  info 'Chapter 6 basic checks passed. Continue with Chapter 7 inside chroot.'
 }
 
-# ==============================================================================
-# Chapter 6: Temporary Tools (runs as user 'lfs')
-# ==============================================================================
-step_ch6() {
-  require_root
-  log "Chapter 6: Cross-Compiling Temporary Tools (running as user 'lfs')"
-
-  su - lfs -c '
-set -Eeuo pipefail
-source ~/.bashrc
-cd "$LFS/sources"
-
-run_pkg() {
-  local tarball="$1"
-  local body="$2"
-  local src_dir
-  rm -rf /tmp/lfs_build && mkdir -p /tmp/lfs_build
-  tar -xf "$LFS/sources/$tarball" -C /tmp/lfs_build
-  src_dir="$(find /tmp/lfs_build -mindepth 1 -maxdepth 1 -type d | head -n1)"
-  [[ -n "$src_dir" ]] || { echo "Failed to extract $tarball"; exit 1; }
-  (
-    cd "$src_dir"
-    eval "$body"
-  )
-  rm -rf /tmp/lfs_build
+enter_chroot() {
+  need_root
+  require_lfs_mount
+  [[ -x "$LFS/usr/bin/env" ]] || fail "Missing $LFS/usr/bin/env. Complete Chapter 6 Coreutils before chroot."
+  [[ -x "$LFS/bin/bash" ]] || fail "Missing $LFS/bin/bash. Complete Chapter 6 Bash before chroot."
+  local p
+  for p in dev proc sys run; do
+    mkdir -p "$LFS/$p"
+    mountpoint -q "$LFS/$p" && fail "$LFS/$p is already mounted; unmount it before retrying."
+  done
+  cleanup_chroot_mounts() {
+    set +e
+    for p in run sys proc dev; do mountpoint -q "$LFS/$p" && umount -R "$LFS/$p"; done
+  }
+  trap cleanup_chroot_mounts EXIT INT TERM
+  mount --rbind /dev "$LFS/dev"; mount --make-rslave "$LFS/dev"
+  mount -t proc proc "$LFS/proc"
+  mount --rbind /sys "$LFS/sys"; mount --make-rslave "$LFS/sys"
+  mount -t tmpfs tmpfs "$LFS/run"
+  info 'Entering LFS chroot. Commands typed at this prompt run inside the target LFS system.'
+  chroot "$LFS" /usr/bin/env -i HOME=/root TERM="$TERM_LFS" PS1='(lfs chroot) \u:\w\$ ' \
+    PATH=/usr/bin:/usr/sbin MAKEFLAGS="-j$JOBS" TESTSUITEFLAGS="-j$JOBS" /bin/bash --login
+  cleanup_chroot_mounts
+  trap - EXIT INT TERM
+  info 'Exited chroot; virtual filesystems unmounted. The LFS root and /boot remain mounted.'
 }
 
-# 6.2 M4
-run_pkg "m4-"*.tar.xz '\''
-  ./configure --prefix=/usr --host=$LFS_TGT --build=$(build-aux/config.guess)
-  make && make DESTDIR=$LFS install
-'\''
-
-# 6.3 Ncurses
-run_pkg "ncurses-"*.tar.gz '\''
-  mkdir -v build
-  pushd build
-    ../configure --prefix=$LFS/tools --host=$LFS_TGT --build=$(../config.guess) --mandir=/usr/share/man --with-manpage-format=normal --with-shared --without-normal --with-cxx-shared --without-debug --without-ada --disable-stripping
-    make && make install
-  popd
-
-  ./configure --prefix=/usr --host=$LFS_TGT --build=$(./config.guess) --mandir=/usr/share/man --with-shared --without-normal --with-cxx-shared --without-debug --without-ada --disable-stripping --enable-widec
-  make
-  make DESTDIR=$LFS TIC_PATH=$(pwd)/build/progs/tic install
-  ln -sv libncursesw.so $LFS/usr/lib/libncurses.so
-  sed -e '\''s/^#if.*XOPEN.*$/#if 1/'\'' -i $LFS/usr/include/curses.h
-'\''
-
-# 6.4 Bash
-run_pkg "bash-"*.tar.gz '\''
-  ./configure --prefix=/usr --build=$(sh support/config.guess) --host=$LFS_TGT --without-bash-malloc
-  make && make DESTDIR=$LFS install
-  ln -sv bash $LFS/bin/sh
-'\''
-
-# 6.5 Coreutils
-run_pkg "coreutils-"*.tar.xz '\''
-  ./configure --prefix=/usr --host=$LFS_TGT --build=$(build-aux/config.guess) --enable-install-program=hostname --without-selinux
-  make && make DESTDIR=$LFS install
-  mv -v $LFS/usr/bin/chroot $LFS/usr/sbin
-  mkdir -pv $LFS/usr/share/man/man8
-  mv -v $LFS/usr/share/man/man1/chroot.1 $LFS/usr/share/man/man8/chroot.8
-  sed -i '\''s/"1"/"8"/'\'' $LFS/usr/share/man/man8/chroot.8
-'\''
-
-# 6.6 Diffutils
-run_pkg "diffutils-"*.tar.xz '\''
-  ./configure --prefix=/usr --host=$LFS_TGT gl_cv_func_strcasecmp_works=yes --build=$(./build-aux/config.guess)
-  make && make DESTDIR=$LFS install
-'\''
-
-# 6.7 File
-run_pkg "file-"*.tar.gz '\''
-  mkdir -v build
-  pushd build
-    ../configure --disable-bzlib --disable-libseccomp --disable-xzlib --disable-zlib
-    make
-  popd
-  ./configure --prefix=/usr --host=$LFS_TGT --build=$(./config.guess)
-  make FILE_COMPILE=$(pwd)/build/src/file
-  make DESTDIR=$LFS install
-  rm -v $LFS/usr/lib/libmagic.la
-'\''
-
-# 6.8 Findutils
-run_pkg "findutils-"*.tar.xz '\''
-  ./configure --prefix=/usr --localstatedir=/var/lib/locate --host=$LFS_TGT --build=$(build-aux/config.guess)
-  make && make DESTDIR=$LFS install
-'\''
-
-# 6.9 Gawk
-run_pkg "gawk-"*.tar.xz '\''
-  sed -i '\''s/extras//'\'' Makefile.in
-  ./configure --prefix=/usr --host=$LFS_TGT --build=$(build-aux/config.guess)
-  make && make DESTDIR=$LFS install
-'\''
-
-# 6.10 Grep
-run_pkg "grep-"*.tar.xz '\''
-  ./configure --prefix=/usr --host=$LFS_TGT --build=$(./config.guess)
-  make && make DESTDIR=$LFS install
-'\''
-
-# 6.11 Gzip
-run_pkg "gzip-"*.tar.xz '\''
-  ./configure --prefix=/usr --host=$LFS_TGT
-  make && make DESTDIR=$LFS install
-'\''
-
-# 6.12 Make
-run_pkg "make-"*.tar.gz '\''
-  ./configure --prefix=/usr --without-guile --host=$LFS_TGT --build=$(build-aux/config.guess)
-  make && make DESTDIR=$LFS install
-'\''
-
-# 6.13 Patch
-run_pkg "patch-"*.tar.xz '\''
-  ./configure --prefix=/usr --host=$LFS_TGT --build=$(build-aux/config.guess)
-  make && make DESTDIR=$LFS install
-'\''
-
-# 6.14 Sed
-run_pkg "sed-"*.tar.xz '\''
-  ./configure --prefix=/usr --host=$LFS_TGT --build=$(./config.guess)
-  make && make DESTDIR=$LFS install
-'\''
-
-# 6.15 Tar
-run_pkg "tar-"*.tar.xz '\''
-  ./configure --prefix=/usr --host=$LFS_TGT --build=$(build-aux/config.guess)
-  make && make DESTDIR=$LFS install
-'\''
-
-# 6.16 Xz
-run_pkg "xz-"*.tar.xz '\''
-  ./configure --prefix=/usr --host=$LFS_TGT --build=$(build-aux/config.guess) --disable-static --docdir=/usr/share/doc/xz
-  make && make DESTDIR=$LFS install
-  rm -v $LFS/usr/lib/liblzma.la
-'\''
-
-# 6.17 Binutils - Pass 2
-run_pkg "binutils-"*.tar.xz '\''
-  sed '\''6009s/$add_dir//'\'' -i ltmain.sh
-  mkdir -v build && cd build
-  ../configure --prefix=/usr \
-               --build=$(../config.guess) \
-               --host=$LFS_TGT \
-               --disable-nls \
-               --enable-shared \
-               --enable-gprofng=no \
-               --disable-werror \
-               --enable-64-bit-bfd \
-               --enable-default-hash-style=gnu
-  make && make DESTDIR=$LFS install
-  rm -v $LFS/usr/lib/lib{bfd,ctf,ctf-nobfd,gprofng,opcodes,sframe}.la
-'\''
-
-# 6.18 GCC - Pass 2
-run_pkg "gcc-"*.tar.xz '\''
-  tar -xf "$LFS/sources/"mpfr-*.tar.xz -C . && mv -v mpfr-* mpfr
-  tar -xf "$LFS/sources/"gmp-*.tar.xz  -C . && mv -v gmp-*  gmp
-  tar -xf "$LFS/sources/"mpc-*.tar.gz  -C . && mv -v mpc-*  mpc
-
-  case $(uname -m) in
-    x86_64)
-      sed -e '\''/m64=/s/lib64/lib/'\'' -i.orig gcc/config/i386/t-linux64
-    ;;
-  esac
-
-  sed '\''/thread_header =/s/@.*@/posix/'\'' -i libgcc/Makefile.in libstdc++-v3/include/Makefile.in
-
-  mkdir -v build && cd build
-  ../configure --build=$(../config.guess) \
-               --host=$LFS_TGT \
-               --target=$LFS_TGT \
-               LDFLAGS_FOR_TARGET=-L$PWD/$LFS_TGT/libgcc \
-               --prefix=/usr \
-               --with-build-sysroot=$LFS \
-               --enable-default-pie \
-               --enable-default-ssp \
-               --disable-nls \
-               --disable-multilib \
-               --disable-libatomic \
-               --disable-libgomp \
-               --disable-libquadmath \
-               --disable-libssp \
-               --disable-libvtv \
-               --enable-languages=c,c++
-  make && make DESTDIR=$LFS install
-  ln -sv gcc $LFS/usr/bin/cc
-'\''
-'
-  mark_done "ch6"
+check_final() {
+  need_root
+  require_lfs_mount
+  local missing=0 p
+  for p in "$LFS/etc/passwd" "$LFS/etc/group" "$LFS/usr/bin/bash" "$LFS/usr/bin/env" "$LFS/usr/bin/systemctl" "$LFS/usr/lib/systemd/systemd" "$LFS/usr/src" "$LFS/sources/linux-$KVER.tar.xz"; do
+    if [[ -e "$p" ]]; then printf 'OK   %s\n' "$p"; else printf 'MISS %s\n' "$p"; missing=1; fi
+  done
+  [[ -x "$LFS/usr/sbin/grub-install" || -x "$LFS/usr/bin/grub-install" ]] && echo 'OK   GRUB installer' || { echo 'MISS GRUB installer (Chapter 8 package 8.65)'; missing=1; }
+  [[ $missing -eq 0 ]] || fail 'The final Chapter 8 system is not complete. The Chapter 8 list in the old file is not a build: follow all official package instructions first.'
+  info 'Final-system preflight passed.'
 }
 
-# ==============================================================================
-# Chapter 7.2-7.3: Ownership & Virtual Kernel Filesystems
-# ==============================================================================
-step_ch7_prep() {
-  require_root
-  log "Chapter 7.2-7.3: Changing Ownership to root & Mounting Virtual FS"
-
-  chown --from lfs -R root:root "$LFS"/{usr,var,etc,tools}
-  case "$(uname -m)" in
-    x86_64) chown --from lfs -R root:root "$LFS/lib64" ;;
-  esac
-
-  mount_vfs
-  mark_done "ch7-prep"
-}
-
-# ==============================================================================
-# Chapter 7.4-7.15: Chroot Skeleton, Temp Tools & Cleanup
-# ==============================================================================
-step_ch7_chroot() {
-  require_root
-  log "Chapter 7.4-7.15: Entering Chroot, Creating Layout & Temp Tools"
-
-  trap umount_vfs EXIT
-
-  run_in_chroot << "EOF"
-set -Eeuo pipefail
-
-mkdir -pv /{boot,home,mnt,opt,srv}
-mkdir -pv /etc/{opt,sysconfig}
-mkdir -pv /lib/firmware
-mkdir -pv /media/{floppy,cdrom}
-mkdir -pv /usr/{,local/}{include,src}
-mkdir -pv /usr/lib/locale
-mkdir -pv /usr/local/{bin,lib,sbin}
-mkdir -pv /usr/{,local/}share/{color,dict,doc,info,locale,man}
-mkdir -pv /usr/{,local/}share/{misc,terminfo,zoneinfo}
-mkdir -pv /usr/{,local/}share/man/man{1..8}
-mkdir -pv /var/{cache,local,log,mail,opt,spool}
-mkdir -pv /var/lib/{color,misc,locate}
-
-ln -sfv /run /var/run
-ln -sfv /run/lock /var/lock
-
-install -dv -m 0750 /root
-install -dv -m 1777 /tmp /var/tmp
-ln -sfv /proc/self/mounts /etc/mtab
-
-cat > /etc/hosts << HOSTSEOF
-127.0.0.1  localhost $(hostname)
-::1        localhost
-HOSTSEOF
-
-cat > /etc/passwd << "PASSWDEOF"
-root:x:0:0:root:/root:/bin/bash
-bin:x:1:1:bin:/dev/null:/usr/bin/false
-daemon:x:6:6:Daemon User:/dev/null:/usr/bin/false
-messagebus:x:18:18:D-Bus Message Daemon User:/run/dbus:/usr/bin/false
-systemd-journal-gateway:x:73:73:systemd Journal Gateway:/:/usr/bin/false
-systemd-journal-remote:x:74:74:systemd Journal Remote:/:/usr/bin/false
-systemd-journal-upload:x:75:75:systemd Journal Upload:/:/usr/bin/false
-systemd-network:x:76:76:systemd Network Management:/:/usr/bin/false
-systemd-resolve:x:77:77:systemd Resolver:/:/usr/bin/false
-systemd-timesync:x:78:78:systemd Time Synchronization:/:/usr/bin/false
-systemd-coredump:x:79:79:systemd Core Dumper:/:/usr/bin/false
-uuidd:x:80:80:UUID Generation Daemon User:/dev/null:/usr/bin/false
-systemd-oom:x:81:81:systemd Out Of Memory Daemon:/:/usr/bin/false
-nobody:x:65534:65534:Unprivileged User:/dev/null:/usr/bin/false
-PASSWDEOF
-
-cat > /etc/group << "GROUPEOF"
-root:x:0:
-bin:x:1:daemon
-sys:x:2:
-kmem:x:3:
-tape:x:4:
-tty:x:5:
-daemon:x:6:
-floppy:x:7:
-disk:x:8:
-lp:x:9:
-dialout:x:10:
-audio:x:11:
-video:x:12:
-utmp:x:13:
-clock:x:14:
-cdrom:x:15:
-adm:x:16:
-messagebus:x:18:
-systemd-journal:x:23:
-input:x:24:
-mail:x:34:
-kvm:x:61:
-systemd-journal-gateway:x:73:
-systemd-journal-remote:x:74:
-systemd-journal-upload:x:75:
-systemd-network:x:76:
-systemd-resolve:x:77:
-systemd-timesync:x:78:
-systemd-coredump:x:79:
-uuidd:x:80:
-systemd-oom:x:81:
-wheel:x:97:
-users:x:999:
-nogroup:x:65534:
-GROUPEOF
-
-if ! id -u tester >/dev/null 2>&1; then
-  echo "tester:x:101:101::/home/tester:/bin/bash" >> /etc/passwd
-  echo "tester:x:101:" >> /etc/group
-  install -o tester -d /home/tester
-fi
-
-touch /var/log/{btmp,lastlog,faillog,wtmp}
-chgrp -v utmp /var/log/lastlog
-chmod -v 664  /var/log/lastlog
-chmod -v 600  /var/log/btmp
-
-# Add Ch. 7.7-7.14 temporary tools (gettext, bison, perl, zlib, mpdecimal,
-# python, texinfo, util-linux) and Ch. 7.15 cleanup from your LFS 13.1 book.
-EOF
-
-  umount_vfs
-  trap - EXIT
-  mark_done "ch7-chroot"
-}
-
-# ==============================================================================
-# Chapter 8: Basic System Software (Chroot)
-# ==============================================================================
-step_ch8() {
-  require_root
-  log "Chapter 8: Installing Basic System Software in Chroot"
-
-  trap umount_vfs EXIT
-  run_in_chroot << "EOF"
-set -Eeuo pipefail
-cd /sources
-
-run_pkg() {
-  local tarball="$1"
-  local body="$2"
-  local src_dir
-  rm -rf /tmp/lfs_ch8 && mkdir -p /tmp/lfs_ch8
-  tar -xf "/sources/$tarball" -C /tmp/lfs_ch8
-  src_dir="$(find /tmp/lfs_ch8 -mindepth 1 -maxdepth 1 -type d | head -n1)"
-  [[ -n "$src_dir" ]] || { echo "Failed to extract $tarball"; exit 1; }
-  (
-    cd "$src_dir"
-    eval "$body"
-  )
-  rm -rf /tmp/lfs_ch8
-}
-
-# Early Chapter 8 packages — add remaining LFS 13.1-systemd Ch. 8 packages in order
-run_pkg "iana-etc-"*.tar.gz '\''
-  cp -v services protocols /etc
-'\''
-
-run_pkg "zlib-"*.tar.gz '\''
-  ./configure --prefix=/usr
-  make && make install
-  rm -fv /usr/lib/libz.a
-'\''
-
-run_pkg "bzip2-"*.tar.gz '\''
-  patch -Np1 -i /sources/bzip2-*-install_docs-1.patch
-  sed -i '\''s@\(ln -s -f \)$(PREFIX)/bin/@\1@'\'' Makefile
-  sed -i "s@(PREFIX)/man@(PREFIX)/share/man@g" Makefile
-  make -f Makefile-libbz2_so && make clean
-  make && make PREFIX=/usr install
-  cp -av libbz2.so.* /usr/lib
-  ln -sv libbz2.so.1.0.8 /usr/lib/libbz2.so
-  cp -v bzip2-shared /usr/bin/bzip2
-  for i in /usr/bin/{bunzip2,bzcat,bzip2}; do
-    ln -sfv bzip2 ${i/bzip2/bunzip2}; ln -sfv bzip2 ${i/bzip2/bzcat}
-  done 2>/dev/null || true
-  rm -fv /usr/lib/libbz2.a
-'\''
-
-run_pkg "xz-"*.tar.xz '\''
-  ./configure --prefix=/usr --disable-static --docdir=/usr/share/doc/xz
-  make && make install
-'\''
-
-run_pkg "lz4-"*.tar.gz '\''
-  make BUILD_STATIC=no PREFIX=/usr
-  make BUILD_STATIC=no PREFIX=/usr install
-'\''
-
-run_pkg "zstd-"*.tar.gz '\''
-  make prefix=/usr
-  make prefix=/usr install
-  rm -v /usr/lib/libzstd.a
-'\''
-
-# Remove temporary test user 'tester' once Chapter 8 test suites complete
-if id -u tester >/dev/null 2>&1; then
-  userdel -r tester
-fi
-EOF
-
-  umount_vfs
-  trap - EXIT
-  mark_done "ch8"
-}
-
-# ==============================================================================
-# Chapter 9: System Configuration (Chroot)
-# ==============================================================================
-step_ch9_config() {
-  require_root
-  validate_login
-  log "Chapter 9: System Configuration for LOGIN='${LOGIN}'"
-
-  trap umount_vfs EXIT
-  run_in_chroot << EOF
-set -Eeuo pipefail
-
-mkdir -pv /etc/systemd/network
-cat > /etc/systemd/network/10-net-dhcp.network << "NETEOF"
+finalize() {
+  need_root
+  check_arch
+  check_final
+  mountpoint -q "$LFS/boot" || fail "$LFS/boot is not mounted. Run ./setup.sh mount first."
+  local disk="$DISK_DEVICE"; [[ -b "$disk" ]] || fail "Target disk missing: $disk"
+  partition_nodes "$disk"
+  [[ "$(findmnt -no SOURCE "$LFS")" == "$ROOT_PART" ]] || fail "$LFS is not mounted from expected root partition $ROOT_PART."
+  [[ "$(findmnt -no SOURCE "$LFS/boot")" == "$BOOT_PART" ]] || fail "$LFS/boot is not mounted from expected boot partition $BOOT_PART."
+  # Refuse to install GRUB on the host's own boot disk.
+  local root_src parent
+  root_src="$(findmnt -no SOURCE / | sed 's/\[.*$//')"
+  if [[ -b "$root_src" ]]; then
+    while read -r parent; do [[ "$parent" != "$disk" ]] || fail 'Refusing to install GRUB on the host system disk.'; done < <(lsblk -s -nrpo NAME "$root_src")
+  fi
+  local root_uuid boot_uuid root_partuuid swap_uuid
+  root_uuid="$(blkid -s UUID -o value "$ROOT_PART")"
+  boot_uuid="$(blkid -s UUID -o value "$BOOT_PART")"
+  root_partuuid="$(blkid -s PARTUUID -o value "$ROOT_PART")"
+  swap_uuid="$(blkid -s UUID -o value "$SWAP_PART")"
+  [[ -n "$root_uuid" && -n "$boot_uuid" && -n "$root_partuuid" && -n "$swap_uuid" ]] || fail 'Could not read partition identifiers.'
+  cat > "$LFS/etc/fstab" <<FSTAB
+# <file system> <mount point> <type> <options> <dump> <pass>
+UUID=$root_uuid  /      ext4  defaults  1  1
+UUID=$boot_uuid  /boot  ext4  defaults  1  2
+UUID=$swap_uuid  swap   swap  pri=1     0  0
+FSTAB
+  mkdir -p "$LFS/etc/systemd/network" "$LFS/etc/systemd/system/getty@tty1.service.d"
+  cat > "$LFS/etc/systemd/network/10-virtualbox-dhcp.network" <<'NETWORK'
 [Match]
 Name=en* eth*
 
 [Network]
 DHCP=yes
-NETEOF
-
-systemctl enable systemd-networkd || true
-systemctl enable systemd-resolved || true
-ln -sfv /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
-
-echo "${LOGIN}" > /etc/hostname
-
-cat > /etc/hosts << "HOSTSEOF"
-127.0.0.1  localhost
-127.0.1.1  ${LOGIN}
-::1        localhost ip6-localhost ip6-loopback
-ff02::1    ip6-allnodes
-ff02::2    ip6-allrouters
-HOSTSEOF
-
-cat > /etc/locale.conf << "LOCEOF"
+NETWORK
+  cat > "$LFS/etc/hostname" <<HOST
+$HOSTNAME_LFS
+HOST
+  cat > "$LFS/etc/hosts" <<HOSTS
+127.0.0.1 localhost
+127.0.1.1 $HOSTNAME_LFS
+::1 localhost ip6-localhost ip6-loopback
+ff02::1 ip6-allnodes
+ff02::2 ip6-allrouters
+HOSTS
+  cat > "$LFS/etc/locale.conf" <<'LOCALE'
 LANG=en_US.UTF-8
-LOCEOF
-
-mkdir -pv /etc/systemd/system/getty@tty1.service.d
-cat > /etc/systemd/system/getty@tty1.service.d/noclear.conf << "TTYEOF"
+LOCALE
+  cat > "$LFS/etc/systemd/system/getty@tty1.service.d/noclear.conf" <<'GETTY'
 [Service]
 TTYVTDisallocate=no
-TTYEOF
-
-cat > /etc/shells << "SHELLSEOF"
-/bin/sh
-/bin/bash
-SHELLSEOF
-
-systemctl mask tmp.mount || true
-EOF
-
-  umount_vfs
-  trap - EXIT
-  mark_done "ch9-config"
-}
-
-# ==============================================================================
-# Chapter 10: Install LFS to Target Disk, Kernel, GRUB & Accounts
-# ==============================================================================
-step_ch10_disk() {
-  require_root
-  validate_login
-  log "Chapter 10: Installing LFS (${LOGIN}-linux, kernel ${KVER}) onto ${DISK_DEVICE}"
-
-  [[ -d "$LFS/usr" && -d "$LFS/etc" ]] || die "$LFS does not contain a built LFS tree."
-  [[ -f "$LFS/sources/linux-${KVER}.tar.xz" ]] || die "Missing $LFS/sources/linux-${KVER}.tar.xz."
-  [[ -b "$DISK_DEVICE" ]] || die "$DISK_DEVICE is not a block device."
-  [[ -b "$BOOT_PART" && -b "$SWAP_PART" && -b "$ROOT_PART" ]] ||
-    die "Missing partitions: BOOT_PART=$BOOT_PART SWAP_PART=$SWAP_PART ROOT_PART=$ROOT_PART."
-
-  local disk_name part
-  disk_name="${DISK_DEVICE##*/}"
-  for part in "$BOOT_PART" "$SWAP_PART" "$ROOT_PART"; do
-    [[ "$(lsblk -dnro PKNAME "$part" 2>/dev/null || true)" == "$disk_name" ]] ||
-      die "$part does not belong to $DISK_DEVICE."
-    ! findmnt -rn -S "$part" >/dev/null ||
-      die "$part is already mounted; unmount it before running ch10-disk."
-  done
-
-  [[ "$(lsblk -dnro PTTYPE "$DISK_DEVICE" 2>/dev/null || true)" == "dos" ]] ||
-    die "$DISK_DEVICE must use a DOS/MBR partition table for i386-pc GRUB."
-  [[ "$(blkid -o value -s TYPE "$BOOT_PART" 2>/dev/null || true)" == "ext4" ]] ||
-    die "$BOOT_PART must be formatted as ext4."
-  [[ "$(blkid -o value -s TYPE "$ROOT_PART" 2>/dev/null || true)" == "ext4" ]] ||
-    die "$ROOT_PART must be formatted as ext4."
-  [[ "$(blkid -o value -s TYPE "$SWAP_PART" 2>/dev/null || true)" == "swap" ]] ||
-    die "$SWAP_PART must be initialized as swap."
-
-  umount_vfs
-  ! mountpoint -q "$LFS" || die "$LFS is a mountpoint; keep $LFS as your build directory and target mount at $DISK_MNT."
-
-  LFS_ARCHIVE="$(realpath -m "$LFS_ARCHIVE")"
-  case "$LFS_ARCHIVE" in
-    "$LFS"/*|"$DISK_MNT"/*)
-      die "LFS_ARCHIVE must not reside inside $LFS or $DISK_MNT."
-      ;;
-  esac
-  mkdir -p "$(dirname "$LFS_ARCHIVE")"
-
-  log "Archiving completed LFS tree (excluding ./sources and ./tmp/*) -> $LFS_ARCHIVE"
-  rm -f "$LFS_ARCHIVE"
-  tar --exclude='./sources' --exclude='./tmp/*' -cJpf "$LFS_ARCHIVE" -C "$LFS" .
-
-  trap cleanup_all_mounts EXIT
-
-  mkdir -p "$DISK_MNT"
-  mount "$ROOT_PART" "$DISK_MNT"
-
-  local unexpected
-  unexpected="$(find "$DISK_MNT" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit)"
-  [[ -z "$unexpected" ]] || die "$DISK_MNT ($ROOT_PART) is not empty (found: $unexpected)."
-
-  log "Extracting LFS archive onto $ROOT_PART"
-  tar -xJpf "$LFS_ARCHIVE" -C "$DISK_MNT"
-
-  mkdir -p "$DISK_MNT/boot"
-  mount "$BOOT_PART" "$DISK_MNT/boot"
-
-  if [[ -f "$LFS/sources/linux-${KVER}.tar.xz" ]]; then
-    mkdir -p "$DISK_MNT/sources"
-    cp -f "$LFS/sources/linux-${KVER}.tar.xz" "$DISK_MNT/sources/"
+GETTY
+  printf '/bin/sh\n/bin/bash\n' > "$LFS/etc/shells"
+  ln -sfn /run/systemd/resolve/stub-resolv.conf "$LFS/etc/resolv.conf"
+  # Enable services offline; systemctl --root edits target symlinks without starting host services.
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --root="$LFS" enable systemd-networkd.service systemd-resolved.service >/dev/null
   fi
 
-  local root_uuid boot_uuid swap_uuid root_partuuid
-  root_uuid="$(blkid -s UUID -o value "$ROOT_PART")"
-  boot_uuid="$(blkid -s UUID -o value "$BOOT_PART")"
-  swap_uuid="$(blkid -s UUID -o value "$SWAP_PART")"
-  root_partuuid="$(blkid -s PARTUUID -o value "$ROOT_PART")"
+  local vfs=(dev proc sys run) p
+  for p in "${vfs[@]}"; do mkdir -p "$LFS/$p"; mountpoint -q "$LFS/$p" && fail "$LFS/$p is already mounted."; done
+  cleanup_finalize_mounts() { set +e; for p in run sys proc dev; do mountpoint -q "$LFS/$p" && umount -R "$LFS/$p"; done; }
+  trap cleanup_finalize_mounts EXIT INT TERM
+  mount --rbind /dev "$LFS/dev"; mount --make-rslave "$LFS/dev"
+  mount -t proc proc "$LFS/proc"
+  mount --rbind /sys "$LFS/sys"; mount --make-rslave "$LFS/sys"
+  mount -t tmpfs tmpfs "$LFS/run"
 
-  [[ -n "$root_uuid" && -n "$boot_uuid" && -n "$swap_uuid" && -n "$root_partuuid" ]] ||
-    die "Failed to read UUID/PARTUUID values from target partitions."
-
-  cat > "$DISK_MNT/etc/fstab" << EOF
-# file system    mount-point  type    options   dump  fsck order
-UUID=${root_uuid}  /            ext4    defaults  1     1
-UUID=${boot_uuid}  /boot        ext4    defaults  1     2
-UUID=${swap_uuid}  swap         swap    pri=1     0     0
-EOF
-
-  mkdir -p "$DISK_MNT"/{dev,proc,sys,run,boot/grub}
-  mount --rbind /dev "$DISK_MNT/dev"
-  mount --make-rslave "$DISK_MNT/dev"
-  mount -t proc proc "$DISK_MNT/proc"
-  mount --rbind /sys "$DISK_MNT/sys"
-  mount --make-rslave "$DISK_MNT/sys"
-  mount -t tmpfs tmpfs "$DISK_MNT/run"
-
-  chroot "$DISK_MNT" /usr/bin/env -i \
-    HOME=/root \
-    TERM="${TERM:-linux}" \
-    PATH=/usr/bin:/usr/sbin \
-    LOGIN="$LOGIN" \
-    KVER="$KVER" \
-    DISK_DEVICE="$DISK_DEVICE" \
-    ROOT_PARTUUID="$root_partuuid" \
-    BOOT_UUID="$boot_uuid" \
-    JOBS="$JOBS" \
-    MENUCONFIG="$MENUCONFIG" \
-    /bin/bash --login -c '
+  info 'Building the kernel and installing GRUB inside the target LFS system.'
+  chroot "$LFS" /usr/bin/env -i HOME=/root TERM="$TERM_LFS" PATH=/usr/bin:/usr/sbin \
+    LOGIN="$LOGIN" HOSTNAME_LFS="$HOSTNAME_LFS" KVER="$KVER" JOBS="$JOBS" \
+    DISK_DEVICE="$disk" ROOT_PARTUUID="$root_partuuid" BOOT_UUID="$boot_uuid" /bin/bash -s <<'CHROOT'
 set -Eeuo pipefail
-
+command -v make >/dev/null || { echo 'make missing in LFS; Chapter 8 is incomplete.' >&2; exit 1; }
+command -v grub-install >/dev/null || { echo 'grub-install missing in LFS; install LFS Chapter 8 GRUB first.' >&2; exit 1; }
+[[ -f "/sources/linux-$KVER.tar.xz" ]] || { echo "Missing /sources/linux-$KVER.tar.xz" >&2; exit 1; }
 mkdir -p /usr/src
-rm -rf "/usr/src/kernel-$KVER" "/usr/src/linux-$KVER"
+rm -rf "/usr/src/linux-$KVER"
 tar -xf "/sources/linux-$KVER.tar.xz" -C /usr/src
-mv "/usr/src/linux-$KVER" "/usr/src/kernel-$KVER"
-
-cd "/usr/src/kernel-$KVER"
+cd "/usr/src/linux-$KVER"
 make mrproper
 make defconfig
 scripts/config --disable LOCALVERSION_AUTO
 scripts/config --set-str LOCALVERSION "-$LOGIN"
 scripts/config --enable DEVTMPFS
 scripts/config --enable DEVTMPFS_MOUNT
+scripts/config --enable EXT4_FS
 scripts/config --enable ATA
+scripts/config --enable ATA_PIIX
+scripts/config --enable SATA_AHCI
 scripts/config --enable SCSI
 scripts/config --enable BLK_DEV_SD
-scripts/config --enable SATA_AHCI
-scripts/config --enable EXT4_FS
 scripts/config --enable E1000
 scripts/config --enable E1000E
 make olddefconfig
-
-if [[ "$MENUCONFIG" == "1" ]]; then
-  make menuconfig
-  scripts/config --disable LOCALVERSION_AUTO
-  scripts/config --set-str LOCALVERSION "-$LOGIN"
-  make olddefconfig
-fi
-
 make -j"$JOBS"
 make modules_install
-
 install -Dm0644 arch/x86/boot/bzImage "/boot/vmlinuz-$KVER-$LOGIN"
 install -Dm0644 System.map "/boot/System.map-$KVER-$LOGIN"
 install -Dm0644 .config "/boot/config-$KVER-$LOGIN"
-
-cat > /etc/os-release << OSREL
+cat > /etc/os-release <<OSREL
 NAME="$LOGIN-linux"
 VERSION="1.0"
 ID=${LOGIN}linux
 PRETTY_NAME="$LOGIN-linux 1.0"
 OSREL
-
 mkdir -p /boot/grub
-cat > /boot/grub/grub.cfg << GRUB
+cat > /boot/grub/grub.cfg <<GRUB
 set default=0
 set timeout=5
 insmod part_msdos
@@ -977,103 +431,40 @@ menuentry "$LOGIN-linux, Linux $KVER-$LOGIN" {
     linux /vmlinuz-$KVER-$LOGIN root=PARTUUID=$ROOT_PARTUUID ro rootwait loglevel=3
 }
 GRUB
-
 grub-install --target=i386-pc --recheck --boot-directory=/boot "$DISK_DEVICE"
-
 pwconv
 grpconv
-if getent passwd tester >/dev/null 2>&1; then
-  userdel --remove tester || true
-fi
-if ! getent group "$LOGIN" >/dev/null 2>&1; then
-  groupadd "$LOGIN"
-fi
+if getent passwd tester >/dev/null 2>&1; then userdel --remove tester; fi
+if ! getent group "$LOGIN" >/dev/null 2>&1; then groupadd "$LOGIN"; fi
 if ! id "$LOGIN" >/dev/null 2>&1; then
-  useradd --create-home --gid "$LOGIN" --shell /bin/bash \
-    --groups wheel,audio,video,input "$LOGIN"
+  useradd --create-home --gid "$LOGIN" --shell /bin/bash --groups wheel,audio,video,input "$LOGIN"
 fi
-
-if [[ -t 0 && -t 1 ]]; then
-  printf "Set password for LFS user %s:\n" "$LOGIN"
-  passwd "$LOGIN"
-  printf "Set password for LFS root:\n"
-  passwd root
-else
-  echo "Non-interactive shell: set passwords manually inside target system or run chroot passwd."
-fi
-'
-
-  cleanup_all_mounts
-  trap - EXIT
-  mark_done "ch10-disk"
-  log "Chapter 10 completed for $DISK_DEVICE (user: $LOGIN, kernel: $KVER-$LOGIN)."
+printf 'Set password for final LFS user %s:\n' "$LOGIN"
+passwd "$LOGIN"
+printf 'Set password for LFS root:\n'
+passwd root
+CHROOT
+  cleanup_finalize_mounts
+  trap - EXIT INT TERM
+  info 'Finalization completed. Kernel, GRUB, fstab and permanent user were created inside the target LFS system.'
+  printf 'Final login: %s\nTarget disk: %s\nBoot mode: Legacy BIOS (VirtualBox EFI must be OFF)\n' "$LOGIN" "$disk"
 }
 
-# ==============================================================================
-# CLI / Status / Reset
-# ==============================================================================
-show_status() {
-  echo "LOGIN=$LOGIN | LFS=$LFS | LFS_VERSION=$LFS_VERSION | KVER=$KVER | DISK_DEVICE=$DISK_DEVICE"
-  echo "BOOT_PART=$BOOT_PART | SWAP_PART=$SWAP_PART | ROOT_PART=$ROOT_PART | JOBS=$JOBS"
-  echo "--- Completed steps ---"
-  ls -1 "$STATE_DIR" 2>/dev/null | sed 's/\.done$//' || echo "(none)"
-  echo "--- Active mounts ---"
-  grep -E "($LFS|$DISK_MNT)" /proc/self/mounts || echo "(none)"
-}
-
-show_help() {
-  cat << EOF
-Usage: $0 <command> [args]
-
-Commands:
-  all           Run all stages end-to-end
-  host-prep     Ch. 2 host packages & checks
-  sources       Ch. 3 download & verify sources
-  prepare-lfs   Ch. 4 directories, lfs user & ~/.bashrc
-  ch5           Ch. 5 cross-toolchain (as 'lfs')
-  ch6           Ch. 6 temporary tools (as 'lfs')
-  ch7-prep      Ch. 7.2-7.3 ownership & virtual kernel filesystems
-  ch7-chroot    Ch. 7.4-7.15 chroot skeleton & temp tools
-  ch8           Ch. 8 basic system software
-  ch9-config    Ch. 9 network, hostname, hosts, locale, tty, shells
-  ch10-disk     Ch. 10 archive, install to target disk, kernel, GRUB, users
-  mount-vfs     Mount LFS virtual kernel filesystems
-  umount-vfs    Unmount LFS & target disk filesystems
-  retry <step>  Clear marker for <step> and re-run it
-  status        Show config, completed steps, and active mounts
-  help          Show this message
-EOF
-}
-
-main() {
-  local cmd="${1:-help}"
-  case "$cmd" in
-    all)
-      for s in host-prep sources prepare-lfs ch5 ch6 ch7-prep ch7-chroot ch8 ch9-config ch10-disk; do
-        is_done "$s" && log "Skipping '$s' (already marked done)" || "$0" "$s"
-      done
-      ;;
-    host-prep)    step_host_prep 2>&1 | tee -a "$LOG_DIR/host-prep.log" ;;
-    sources)      step_sources 2>&1 | tee -a "$LOG_DIR/sources.log" ;;
-    prepare-lfs)  step_prepare_lfs 2>&1 | tee -a "$LOG_DIR/prepare-lfs.log" ;;
-    ch5)          step_ch5 2>&1 | tee -a "$LOG_DIR/ch5.log" ;;
-    ch6)          step_ch6 2>&1 | tee -a "$LOG_DIR/ch6.log" ;;
-    ch7-prep)     step_ch7_prep 2>&1 | tee -a "$LOG_DIR/ch7-prep.log" ;;
-    ch7-chroot)   step_ch7_chroot 2>&1 | tee -a "$LOG_DIR/ch7-chroot.log" ;;
-    ch8)          step_ch8 2>&1 | tee -a "$LOG_DIR/ch8.log" ;;
-    ch9-config)   step_ch9_config 2>&1 | tee -a "$LOG_DIR/ch9-config.log" ;;
-    ch10-disk)    step_ch10_disk 2>&1 | tee -a "$LOG_DIR/ch10-disk.log" ;;
-    mount-vfs)    mount_vfs ;;
-    umount-vfs)   cleanup_all_mounts ;;
-    retry)
-      [[ -n "${2:-}" ]] || die "Usage: $0 retry <step>"
-      reset_step "$2"
-      "$0" "$2"
-      ;;
-    status)       show_status ;;
-    help|-h|--help) show_help ;;
-    *)            die "Unknown command '$cmd'. Run '$0 help'." ;;
-  esac
-}
-
-main "$@"
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  help|-h|--help) usage ;;
+  host-check) host_check ;;
+  host-deps) host_deps ;;
+  disk-list) disk_list ;;
+  disk-prepare) disk_prepare "${1:-}" ;;
+  mount) mount_lfs "${1:-$DISK_DEVICE}" ;;
+  umount|unmount) umount_lfs ;;
+  sources) sources ;;
+  prepare) prepare ;;
+  enter-lfs) enter_lfs ;;
+  check-toolchain) check_toolchain ;;
+  chroot) enter_chroot ;;
+  check-final) check_final ;;
+  finalize) finalize ;;
+  *) usage >&2; fail "Unknown command: $cmd" ;;
+esac
