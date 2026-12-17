@@ -1183,7 +1183,7 @@ build_pkg bison-3.8.2.tar.xz bison-3.8.2 bash -c './configure --prefix=/usr --do
 # 7.9 Perl
 build_pkg perl-5.44.0.tar.xz perl-5.44.0 bash -c 'sh Configure -des -D prefix=/usr -D vendorprefix=/usr -D useshrplib -D privlib=/usr/lib/perl5/5.44/core_perl -D archlib=/usr/lib/perl5/5.44/core_perl -D sitelib=/usr/lib/perl5/5.44/site_perl -D sitearch=/usr/lib/perl5/5.44/site_perl -D vendorlib=/usr/lib/perl5/5.44/vendor_perl -D vendorarch=/usr/lib/perl5/5.44/vendor_perl && make -j"${JOBS:-1}" && make install'
 # 7.10 Zlib
-build_pkg zlib-1.3.2.tar.xz zlib-1.3.2 bash -c './configure --prefix=/usr && make -j"${JOBS:-1}" && make install && rm -fv /usr/lib/libz.a'
+build_pkg zlib-1.3.2.tar.gz zlib-1.3.2 bash -c './configure --prefix=/usr && make -j"${JOBS:-1}" && make install && rm -fv /usr/lib/libz.a'
 # 7.11 mpdecimal
 build_pkg mpdecimal-4.0.1.tar.gz mpdecimal-4.0.1 bash -c './configure --prefix=/usr --disable-static --docdir=/usr/share/doc/mpdecimal-4.0.1 && make -j"${JOBS:-1}" && make install'
 # 7.12 Python (capital P in the archive and directory)
