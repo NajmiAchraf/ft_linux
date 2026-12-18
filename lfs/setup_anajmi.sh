@@ -47,7 +47,7 @@ Commands:
   build-chapter5       Automatically build all official LFS Chapter 5 packages as lfs
   build-chapter6       Automatically build all official LFS Chapter 6 packages as lfs
   build-chapter7       Automate LFS Chapter 7 inside the target chroot
-  build-chapter8       Build all Chapter 8 packages from official 13.1-systemd instructions
+  build-chapter8       Build all Chapter 8 packages (runs ft_linux_chapter8.sh, resumable)
   check-toolchain      Check Chapter 6 outputs before entering chroot
   chroot               Enter LFS chroot with virtual filesystems mounted (manual shell)
   build-chapter9       Configure the installed system (fstab, hostname, network, locale)
@@ -74,7 +74,7 @@ Typical sequence:
   # or use ./setup.sh finalize to run both stages in sequence
   ./setup.sh umount
 
-This is a single-file setup: Chapter 5/6 build worker and Chapter 8 instruction generator are embedded in setup.sh and materialized automatically under the mounted LFS filesystem. No companion scripts directory is required. Chapters 5 and 6 are automated from the official LFS 13.1-systemd instructions. Chapters 7 and 8 are automated by their respective build commands. Chapter 8 command blocks are extracted from the official 13.1-systemd book, checked for shell syntax, and tracked per package page so a failed page can be retried. finalize applies the Chapter 9 configuration and performs the Chapter 10 kernel/GRUB installation.
+Files: setup.sh (this dispatcher, with the Chapter 5/6 worker embedded) and ft_linux_chapter8.sh (Chapter 8, run inside the chroot; keep it next to setup.sh). Chapters 5, 6 and 8 are resumable: finished packages are skipped when a command is re-run. finalize applies the Chapter 9 configuration and performs the Chapter 10 kernel/GRUB installation.
 Never run the old setup(3).sh as a shell script; it is a mixed notes/commands document.
 USAGE
 }
@@ -783,201 +783,6 @@ info "Build log: $LOG_FILE"
 
 FT_LINUX_STAGE_WORKER
   chmod 0755 "$state/build-lfs-stage.sh"
-  cat > "$state/build-lfs-chapter8.py" <<'FT_LINUX_CHAPTER8_GENERATOR'
-#!/usr/bin/env python3
-"""Generate a resumable Chapter 8 runner from the official LFS 13.1-systemd HTML book.
-
-Only DocBook userinput blocks from the Chapter 8 package pages are extracted.
-The generated script is executed inside the already-built LFS chroot as root.
-"""
-from __future__ import annotations
-
-import html
-import re
-import subprocess
-import sys
-import urllib.parse
-import urllib.request
-from html.parser import HTMLParser
-from pathlib import Path
-
-BASE = "https://www.linuxfromscratch.org/lfs/view/13.1-systemd/chapter08/"
-CACHE = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/tmp/ft-linux-lfs-ch8")
-OUTPUT = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("/tmp/ft-linux-chapter8.generated.sh")
-
-class PageParser(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.links: list[tuple[str, str]] = []
-        self._href: str | None = None
-        self._link_text: list[str] = []
-        self.blocks: list[str] = []
-        self._userinput_depth = 0
-        self._div_userinput_stack: list[bool] = []
-        self._pre_depth = 0
-        self._capture: list[str] | None = None
-
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        classes = attrs.get("class", "").split()
-        if tag == "a" and attrs.get("href"):
-            self._href = attrs["href"]
-            self._link_text = []
-        if tag == "div":
-            is_userinput = "userinput" in classes
-            self._div_userinput_stack.append(is_userinput)
-            if is_userinput:
-                self._userinput_depth += 1
-        if tag == "pre" and (self._userinput_depth or "userinput" in classes):
-            self._pre_depth += 1
-            if self._capture is None:
-                self._capture = []
-
-    def handle_endtag(self, tag):
-        if tag == "a" and self._href is not None:
-            self.links.append((self._href, " ".join("".join(self._link_text).split())))
-            self._href = None
-            self._link_text = []
-        if tag == "pre" and self._pre_depth:
-            self._pre_depth -= 1
-            if self._pre_depth == 0 and self._capture is not None:
-                block = "".join(self._capture).strip()
-                if block:
-                    self.blocks.append(block)
-                self._capture = None
-        if tag == "div" and self._div_userinput_stack:
-            if self._div_userinput_stack.pop():
-                self._userinput_depth -= 1
-
-    def handle_data(self, data):
-        if self._href is not None:
-            self._link_text.append(data)
-        if self._capture is not None and self._pre_depth:
-            self._capture.append(data)
-
-
-def fetch(url: str, dest: Path) -> str:
-    if dest.exists() and dest.stat().st_size > 1000:
-        return dest.read_text(encoding="utf-8", errors="replace")
-    request = urllib.request.Request(url, headers={"User-Agent": "ft_linux-LFS-build/1.0"})
-    with urllib.request.urlopen(request, timeout=45) as response:
-        raw = response.read()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(raw)
-    return raw.decode("utf-8", errors="replace")
-
-
-def safe_name(url: str) -> str:
-    name = Path(urllib.parse.urlparse(url).path).name
-    if not name or not name.endswith(".html"):
-        raise RuntimeError(f"Unexpected Chapter 8 page URL: {url}")
-    return re.sub(r"[^A-Za-z0-9_.-]", "_", name)
-
-
-def main() -> None:
-    CACHE.mkdir(parents=True, exist_ok=True)
-    index_url = BASE + "chapter08.html"
-    index_html = fetch(index_url, CACHE / "chapter08.html")
-    index = PageParser(); index.feed(index_html)
-
-    pages: list[tuple[str, str]] = []
-    seen = set()
-    for href, label in index.links:
-        absolute = urllib.parse.urljoin(index_url, href)
-        parsed = urllib.parse.urlparse(absolute)
-        if parsed.netloc != "www.linuxfromscratch.org":
-            continue
-        if "/lfs/view/13.1-systemd/chapter08/" not in parsed.path:
-            continue
-        if not parsed.path.endswith(".html") or parsed.path.endswith("/chapter08.html"):
-            continue
-        if Path(parsed.path).name in {"introduction.html", "package-management.html"}:
-            continue
-        if parsed.path not in seen:
-            seen.add(parsed.path)
-            pages.append((absolute, label or Path(parsed.path).stem))
-
-    # The Chapter 8 table of contents contains more than sixty package sections.
-    # Fail closed rather than silently generating an incomplete installation.
-    if len(pages) < 60:
-        raise RuntimeError(f"Only found {len(pages)} Chapter 8 package pages in the official index; refusing to run an incomplete build.")
-
-    sections: list[tuple[str, str, list[str]]] = []
-    for number, (url, label) in enumerate(pages, 1):
-        filename = safe_name(url)
-        page_html = fetch(url, CACHE / filename)
-        parser = PageParser(); parser.feed(page_html)
-        if not parser.blocks:
-            raise RuntimeError(f"No official userinput command blocks found in {filename}; refusing to generate an incomplete Chapter 8 build.")
-        section_id = re.sub(r"[^a-z0-9]+", "_", Path(filename).stem.lower()).strip("_")
-        sections.append((section_id, label, parser.blocks))
-
-    lines = [
-        "#!/usr/bin/env bash",
-        "set -Eeuo pipefail",
-        "export PATH=/usr/bin:/usr/sbin",
-        "export MAKEFLAGS=\"-j${JOBS:-2}\"",
-        "export TESTSUITEFLAGS=\"-j${JOBS:-2}\"",
-        "STATE=/var/lib/ft-linux/chapter8.done",
-        "mkdir -p /var/lib/ft-linux",
-        "touch \"$STATE\"",
-        "cd /sources",
-        "",
-        "run_section() {",
-        "  local id=\"$1\" title=\"$2\"",
-        "  if grep -Fxq \"$id\" \"$STATE\"; then",
-        "    printf '\\n[SKIP] %s (already completed)\\n' \"$title\"",
-        "    return 0",
-        "  fi",
-        "  printf '\\n========== Chapter 8: %s ==========\\n' \"$title\"",
-        "  local before after newdirs rc",
-        "  before=$(find /sources -mindepth 1 -maxdepth 1 -type d -printf '%f\\n' | sort)",
-        "  if ( set -Eeuo pipefail; cd /sources; section_body ); then",
-        "    printf '%s\\n' \"$id\" >> \"$STATE\"",
-        "  else",
-        "    rc=$?",
-        "    after=$(find /sources -mindepth 1 -maxdepth 1 -type d -printf '%f\\n' | sort)",
-        "    newdirs=$(comm -13 <(printf '%s\\n' \"$before\" | sed '/^[[:space:]]*$/d' | sort -u) <(printf '%s\\n' \"$after\" | sed '/^[[:space:]]*$/d' | sort -u))",
-        "    while IFS= read -r d; do [[ -n \"$d\" ]] && rm -rf -- \"/sources/$d\"; done <<< \"$newdirs\"",
-        "    return \"$rc\"",
-        "  fi",
-        "  printf '[DONE] %s\\n' \"$title\"",
-        "}",
-        "",
-    ]
-    for section_id, label, blocks in sections:
-        lines.append("section_body() {")
-        for block in blocks:
-            # Keep each official command block intact and separated. The shell
-            # evaluates commands in the same section shell, preserving cd/export.
-            lines.append(block)
-            lines.append("")
-        lines.append("}")
-        lines.append(f"run_section {section_id!r} {label!r}")
-        lines.append("")
-
-    lines.extend([
-        "printf '\\nChapter 8 package pages completed.\\n'",
-        "printf 'Completion ledger: %s\\n' \"$STATE\"",
-    ])
-    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    generated = "\n".join(lines) + "\n"
-    check = subprocess.run(["bash", "-n"], input=generated, text=True, capture_output=True)
-    if check.returncode:
-        raise RuntimeError(f"Generated Chapter 8 runner failed bash -n: {check.stderr}")
-    OUTPUT.write_text(generated, encoding="utf-8")
-    OUTPUT.chmod(0o755)
-    print(f"Generated {OUTPUT} from {len(sections)} official Chapter 8 pages.")
-
-if __name__ == "__main__":
-    try:
-        main()
-    except Exception as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        raise SystemExit(1)
-
-FT_LINUX_CHAPTER8_GENERATOR
-  chmod 0644 "$state/build-lfs-chapter8.py"
 }
 
 run_lfs_build() {
@@ -1231,29 +1036,32 @@ build_chapter8() {
   require_lfs_mount
   [[ -x "$LFS/usr/bin/python3" ]] || fail 'Chapter 7 Python is missing. Complete ./setup.sh build-chapter7 first.'
   [[ -x "$LFS/usr/bin/gettext" || -x "$LFS/usr/bin/msgfmt" ]] || fail 'Chapter 7 Gettext tools are missing. Complete ./setup.sh build-chapter7 first.'
-  [[ -f "$LFS/sources/wget-list-systemd" || -f "$LFS/wget-list-systemd" ]] || info 'Source manifest not found locally; Chapter 8 will stop on the first missing archive.'
-  ensure_embedded_helpers
-  local helper="$LFS/.ft-linux-build-state/build-lfs-chapter8.py"
-  need_cmd python3
-  local cache="$LFS/var/cache/ft-linux/chapter8-book"
-  local generated="$LFS/root/.ft-linux-chapter8.generated.sh"
-  mkdir -p "$cache" "$LFS/root"
-  info 'Extracting the official LFS 13.1-systemd Chapter 8 command blocks and validating the generated runner.'
-  python3 "$helper" "$cache" "$generated"
-  chmod 0700 "$generated"
-  info 'Starting resumable Chapter 8 build inside the LFS chroot. Existing Chapter 5-7 work is preserved.'
-  info 'Completed package pages are recorded in /var/lib/ft-linux/chapter8.done inside the target system.'
-  run_chroot_file /root/.ft-linux-chapter8.generated.sh
-  info 'Chapter 8 package pages completed. Run ./setup.sh check-final before finalization.'
+  # Chapter 8 lives in its own file (commands from chapter_8.txt), next to this script.
+  local here script
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  script="${CHAPTER8_SCRIPT:-$here/ft_linux_chapter8.sh}"
+  [[ -f "$script" ]] || fail "Missing $script (ft_linux_chapter8.sh must sit next to setup.sh)."
+  bash -n "$script" || fail "Syntax error in $script."
+  install -d -m 0755 "$LFS/root"
+  install -m 0700 "$script" "$LFS/root/.ft-linux-chapter8.sh"
+  info 'Starting resumable Chapter 8 build inside the LFS chroot (ft_linux_chapter8.sh).'
+  info 'Finished packages: /var/lib/ft-linux/chapter8.done   Logs: /var/log/ft-linux-ch8/ (inside the target).'
+  run_chroot_file /root/.ft-linux-chapter8.sh
+  info 'Chapter 8 completed. Run ./setup.sh check-final before finalization.'
 }
 
 check_final() {
   need_root
   require_lfs_mount
   local missing=0 p
-  for p in "$LFS/etc/passwd" "$LFS/etc/group" "$LFS/usr/bin/bash" "$LFS/usr/bin/env" "$LFS/usr/bin/systemctl" "$LFS/usr/lib/systemd/systemd" "$LFS/usr/src" "$LFS/sources/linux-$KVER.tar.xz"; do
+  for p in "$LFS/etc/passwd" "$LFS/etc/group" "$LFS/usr/bin/bash" "$LFS/usr/bin/env" "$LFS/usr/src" "$LFS/sources/linux-$KVER.tar.xz"; do
     if [[ -e "$p" ]]; then printf 'OK   %s\n' "$p"; else printf 'MISS %s\n' "$p"; missing=1; fi
   done
+  if compgen -G "$LFS/sources/sysvinit-[0-9]*.tar.*" >/dev/null; then
+    [[ -x "$LFS/usr/sbin/init" || -x "$LFS/sbin/init" ]] && echo 'OK   SysVinit' || { echo 'MISS SysVinit (8.82)'; missing=1; }
+  else
+    [[ -x "$LFS/usr/bin/systemctl" && -x "$LFS/usr/lib/systemd/systemd" ]] && echo 'OK   systemd' || { echo 'MISS systemd (Chapter 8)'; missing=1; }
+  fi
   [[ -x "$LFS/usr/sbin/grub-install" || -x "$LFS/usr/bin/grub-install" ]] && echo 'OK   GRUB installer' || { echo 'MISS GRUB installer (Chapter 8 package 8.65)'; missing=1; }
   [[ $missing -eq 0 ]] || fail 'The final Chapter 8 system is not complete. Run ./setup.sh build-chapter8 and resolve any package failures first.'
   info 'Final-system preflight passed.'
