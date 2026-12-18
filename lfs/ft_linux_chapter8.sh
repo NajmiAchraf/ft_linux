@@ -347,14 +347,14 @@ pkg_libxcrypt() {
     make install
 
     # second build for LSB compliance: libcrypt.so.1
-    make distclean
-    ./configure --prefix=/usr                \
-                --enable-hashes=strong,glibc \
-                --enable-obsolete-api=glibc  \
-                --disable-static             \
-                --disable-failure-tokens
-    make
-    cp -av --remove-destination .libs/libcrypt.so.1* /usr/lib
+    # make distclean
+    # ./configure --prefix=/usr                \
+    #             --enable-hashes=strong,glibc \
+    #             --enable-obsolete-api=glibc  \
+    #             --disable-static             \
+    #             --disable-failure-tokens
+    # make
+    # cp -av --remove-destination .libs/libcrypt.so.1* /usr/lib
 }
 
 pkg_shadow() {
