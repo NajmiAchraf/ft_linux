@@ -110,14 +110,22 @@ If Chapter 7 fails, read the first failing command and the missing archive/versi
 
 Run:
 
+```bash
+./setup.sh build-chapter8
+```
+It will copy `ft_linux_chapter8.sh` into `/root/.ft_linux_chapter8.sh` inside the target and then execute it. The script will download the Chapter 8 package pages from the official LFS 13.1-systemd book, extract the command blocks, and run them in order.
+
 Enter the chroot with if not already done:
 ```bash
 ./setup.sh chroot
 ```
-Then inside the chroot, run:
+
+Go to /root and run:
 ```bash
-./setup.sh build-chapter8
+cd /root
+./.ft_linux_chapter8.sh
 ```
+
 # Then exit the chroot.
 
 Chapter 8 is the main installation of the final system packages. It is not a manual chroot session and it is not replaced by a package-name checklist.
