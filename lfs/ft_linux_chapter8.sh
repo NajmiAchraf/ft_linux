@@ -338,16 +338,20 @@ pkg_libcap() {
 
 pkg_libxcrypt() {
     std --enable-hashes=strong,glibc --enable-obsolete-api=no --disable-static --disable-failure-tokens
-    sed -i 's/(const char \*)/(char *)/g' /sources/libxcrypt-4.5.2/lib/crypt-sm3-yescrypt.c /sources/libxcrypt-4.5.2/lib/crypt-gost-yescrypt.c
     # second build for LSB compliance: libcrypt.so.1
-    make distclean
-    ./configure --prefix=/usr                \
-                --enable-hashes=strong,glibc \
-                --enable-obsolete-api=no     \
-                --disable-static             \
-                --disable-failure-tokens
+    # make distclean
+    # ./configure --prefix=/usr                \
+    #             --enable-hashes=strong,glibc \
+    #             --enable-obsolete-api=no     \
+    #             --disable-static             \
+    #             --disable-failure-tokens
+    # make
+    # cp -av --remove-destination .libs/libcrypt.so.1* /usr/lib
+    # make install
+
+    # fix 
+    sed -i 's/(const char \*)/(char *)/g' /sources/libxcrypt-4.5.2/lib/crypt-sm3-yescrypt.c /sources/libxcrypt-4.5.2/lib/crypt-gost-yescrypt.c
     make
-    cp -av --remove-destination .libs/libcrypt.so.1* /usr/lib
     make install
 }
 
