@@ -45,13 +45,15 @@ Set the disk variable once in the root shell so every separate command uses the 
 ```bash
 sudo -i
 cd /path/to/ft_linux
+export PATH=$PATH"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin"
 export LFS=/lfs
-export DISK_DEVICE=/dev/sdX
+export DISK_DEVICE=/dev/sdb
 export LOGIN=anajmi
 export HOSTNAME_LFS=anajmi
 export KVER=7.1.8
 export JOBS="$(nproc)"
 ```
+
 
 Do not assume the target is `/dev/sdb`. Check the size, model, partitions, and mount points:
 
@@ -108,9 +110,15 @@ If Chapter 7 fails, read the first failing command and the missing archive/versi
 
 Run:
 
+Enter the chroot with if not already done:
+```bash
+./setup.sh chroot
+```
+Then inside the chroot, run:
 ```bash
 ./setup.sh build-chapter8
 ```
+# Then exit the chroot.
 
 Chapter 8 is the main installation of the final system packages. It is not a manual chroot session and it is not replaced by a package-name checklist.
 
