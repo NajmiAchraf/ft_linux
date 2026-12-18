@@ -490,20 +490,29 @@ pkg_sqlite() {      # present in the 13.1 list (not in the 12.4 text): BLFS-styl
 }
 
 pkg_python() {
-    ./configure --prefix=/usr --enable-shared --with-system-expat --enable-optimizations \
-        --without-static-libpython
+    ./configure --prefix=/usr \
+                --enable-shared \
+                --with-system-expat \
+                --enable-optimizations \
+                --without-static-libpython
+
     make
-    make install
-cat > /etc/pip.conf << EOF
+    make COMPILEALL_OPTS="-j1" install
+
+    cat > /etc/pip.conf << "EOF"
 [global]
 root-user-action = ignore
 disable-pip-version-check = true
 EOF
+
+    shopt -s nullglob
     local docs=("$SRC"/python-*-docs-html.tar.*)
-    if [[ -f ${docs[0]} ]]; then
-        install -v -dm755 /usr/share/doc/python-$V/html
+    shopt -u nullglob
+
+    if (( ${#docs[@]} > 0 )); then
+        install -v -dm755 "/usr/share/doc/python-$V/html"
         tar --strip-components=1 --no-same-owner --no-same-permissions \
-            -C /usr/share/doc/python-$V/html -xvf "${docs[0]}"
+            -C "/usr/share/doc/python-$V/html" -xvf "${docs[0]}"
     fi
 }
 
