@@ -61,7 +61,9 @@ build() {
     if grep -qx "$key" "$STATE"; then log "skip $pat (done)"; return 0; fi
     for tb in "$SRC"/$pat.tar.*; do break; done
     if [[ ! -f $tb ]]; then warn "no tarball for '$pat' in $SRC: package skipped"; return 0; fi
-    first=$(tar -tf "$tb" | head -n1) || { echo "ERROR: Failed to read tarball $tb" >&2; return 1; }
+
+    tar -tf "$tb" >/dev/null || { echo "ERROR: Corrupted tarball $tb" >&2; return 1; }
+    first=$(set +o pipefail; tar -tf "$tb" | head -n1)
     dir=${first%%/*}
     V=$(sed -E 's/^[^0-9]*-?([0-9].*)$/\1/' <<<"$dir"); export V
     log "$dir  (V=$V)"
