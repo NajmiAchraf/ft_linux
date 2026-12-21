@@ -498,7 +498,7 @@ pkg_python() {
 
     make
 
-    make COMPILEALL_OPT="-j1" install
+    make install
 
     cat > /etc/pip.conf << "EOF"
 [global]
