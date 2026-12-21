@@ -519,12 +519,6 @@ pkg_sqlite() {      # present in the 13.1 list (not in the 12.4 text): BLFS-styl
 }
 
 pkg_python() {
-    if [[ -L /dev/shm ]]; then
-        mkdir -pv "/$(readlink /dev/shm)"
-    fi
-    mountpoint -q /dev/shm || mount -vt tmpfs tmpfs /dev/shm
-    chmod 1777 /dev/shm
-
     ./configure --prefix=/usr \
                 --enable-shared \
                 --with-system-expat \
@@ -532,11 +526,7 @@ pkg_python() {
 
     make
 
-    sed -i 's/-j0/-j1/g' Makefile
-    # Allow make to proceed if compileall on empty site-packages returns non-zero
-    sed -i '/compileall\.py.*site-packages/s/^\t/\t-/' Makefile
-
-    make install
+    make -j1 COMPILEALL_OPT="-j1" install
 
     cat > /etc/pip.conf << "EOF"
 [global]
