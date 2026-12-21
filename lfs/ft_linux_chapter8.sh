@@ -20,6 +20,8 @@
 # Optional packages whose tarball is absent are skipped with a warning.
 set -Eeuo pipefail
 
+trap 'rc=$?; printf "\n\033[1;31mERROR: Script failed at line %d (exit code %d): %s\033[0m\n" "$LINENO" "$rc" "$BASH_COMMAND" >&2' ERR
+
 SRC=/sources
 STATE_DIR=/var/lib/ft-linux
 STATE=$STATE_DIR/chapter8.done
@@ -54,20 +56,38 @@ patches() {
 
 # build <tarball-glob> <function> [args]  -- unpack, cd, run, cleanup, record
 build() {
-    local pat=$1 fn=$2 key tb first dir; shift 2
+    local pat=$1 fn=$2 key tb first dir rc; shift 2
     key=${pat//[^A-Za-z0-9._-]/_}
     if grep -qx "$key" "$STATE"; then log "skip $pat (done)"; return 0; fi
     for tb in "$SRC"/$pat.tar.*; do break; done
     if [[ ! -f $tb ]]; then warn "no tarball for '$pat' in $SRC: package skipped"; return 0; fi
-    first=$(tar -tf "$tb" | head -n1 || true); dir=${first%%/*}
+    first=$(tar -tf "$tb" | head -n1) || { echo "ERROR: Failed to read tarball $tb" >&2; return 1; }
+    dir=${first%%/*}
     V=$(sed -E 's/^[^0-9]*-?([0-9].*)$/\1/' <<<"$dir"); export V
     log "$dir  (V=$V)"
     rm -rf "${SRC:?}/$dir"; tar -xf "$tb" -C "$SRC"
     cd "$SRC/$dir"
-    ( set -Eeuo pipefail; "$fn" "$@" ) 2>&1 | tee "$LOGDIR/$key.log"
+
+    set +e
+    (
+        set -Eeuo pipefail
+        trap 'printf "\n[FAIL] %s failed at line %d: %s\n" "'"$fn"'" "$LINENO" "$BASH_COMMAND" >&2' ERR
+        "$fn" "$@"
+    ) 2>&1 | tee "$LOGDIR/$key.log"
+    rc=${PIPESTATUS[0]}
+    set -e
+
+    if (( rc != 0 )); then
+        printf '\n\033[1;31m==> BUILD FAILED: %s (exit code %d)\033[0m\n' "$dir" "$rc" >&2
+        printf '\033[1;31m==> Full log: %s/%s.log\033[0m\n' "$LOGDIR" "$key" >&2
+        tail -n 20 "$LOGDIR/$key.log" >&2
+        exit "$rc"
+    fi
+
     cd "$SRC"; rm -rf "${SRC:?}/$dir"
     echo "$key" >> "$STATE"
 }
+
 
 # std [configure args]: ./configure --prefix=/usr ...; make; make install
 std() { ./configure --prefix=/usr "$@"; make; make install; }
