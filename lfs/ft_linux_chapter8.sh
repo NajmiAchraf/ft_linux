@@ -497,7 +497,8 @@ pkg_python() {
                 --without-static-libpython
 
     make
-    make COMPILEALL_OPTS="-j1" install
+
+    make COMPILEALL_OPT="-j1" install
 
     cat > /etc/pip.conf << "EOF"
 [global]
@@ -511,10 +512,14 @@ EOF
 
     if (( ${#docs[@]} > 0 )); then
         install -v -dm755 "/usr/share/doc/python-$V/html"
-        tar --strip-components=1 --no-same-owner --no-same-permissions \
-            -C "/usr/share/doc/python-$V/html" -xvf "${docs[0]}"
+        tar --strip-components=1 \
+            --no-same-owner \
+            --no-same-permissions \
+            -C "/usr/share/doc/python-$V/html" \
+            -xvf "${docs[0]}"
     fi
 }
+
 
 pkg_ninja() {
     export NINJAJOBS=${NINJAJOBS:-4}
