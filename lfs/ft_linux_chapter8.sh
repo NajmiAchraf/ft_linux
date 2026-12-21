@@ -30,6 +30,13 @@ mkdir -p "$STATE_DIR" "$LOGDIR"
 touch "$STATE"
 export MAKEFLAGS=${MAKEFLAGS:--j$(nproc)}
 
+if [[ -L /dev/shm ]]; then
+    mkdir -pv "/$(readlink /dev/shm)"
+fi
+mountpoint -q /dev/shm || mount -vt tmpfs tmpfs /dev/shm
+chmod 1777 /dev/shm
+
+
 if compgen -G "$SRC/sysvinit-[0-9]*.tar.*" >/dev/null; then EDITION=sysv; else EDITION=systemd; fi
 echo "==> Chapter 8, edition: $EDITION, MAKEFLAGS=$MAKEFLAGS"
 
@@ -520,7 +527,7 @@ pkg_python() {
 
     make
 
-    make install
+    make COMPILEALL_OPT="-j1" install
 
     cat > /etc/pip.conf << "EOF"
 [global]
