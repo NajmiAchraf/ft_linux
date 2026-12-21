@@ -519,13 +519,18 @@ pkg_sqlite() {      # present in the 13.1 list (not in the 12.4 text): BLFS-styl
 }
 
 pkg_python() {
+    # Fix compatibility with OpenSSL 4.x (which removes TLSv1_method / TLSv1_1_method)
+    sed -i 's/case PY_SSL_VERSION_TLS1:/#if !defined(OPENSSL_NO_TLS1) \&\& OPENSSL_VERSION_MAJOR < 4\n    case PY_SSL_VERSION_TLS1:/' Modules/_ssl.c
+    sed -i '/TLSv1_method()/a #endif' Modules/_ssl.c
+    sed -i 's/case PY_SSL_VERSION_TLS1_1:/#if !defined(OPENSSL_NO_TLS1_1) \&\& OPENSSL_VERSION_MAJOR < 4\n    case PY_SSL_VERSION_TLS1_1:/' Modules/_ssl.c
+    sed -i '/TLSv1_1_method()/a #endif' Modules/_ssl.c
+
     ./configure --prefix=/usr \
                 --enable-shared \
                 --with-system-expat \
                 --without-static-libpython
 
     make
-
     make -j1 COMPILEALL_OPT="-j1" install
 
     cat > /etc/pip.conf << "EOF"
@@ -547,7 +552,6 @@ EOF
             -xvf "${docs[0]}"
     fi
 }
-
 
 pkg_ninja() {
     export NINJAJOBS=${NINJAJOBS:-4}
