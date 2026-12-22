@@ -627,6 +627,14 @@ pkg_kbd() {
 }
 
 pkg_tar() {
+    patches tar
+
+    # Fix symbol collision with newer libacl (<sys/acl.h> defines acl_*_at)
+    sed -i -e 's/acl_get_file_at/tar_acl_get_file_at/g' \
+           -e 's/acl_set_file_at/tar_acl_set_file_at/g' \
+           -e 's/acl_delete_def_file_at/tar_acl_delete_def_file_at/g' \
+           src/xattrs.c
+
     FORCE_UNSAFE_CONFIGURE=1 std
     make -C doc install-html docdir=/usr/share/doc/tar-$V
 }
