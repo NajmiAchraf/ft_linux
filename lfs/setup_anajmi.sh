@@ -11,7 +11,7 @@ set -Eeuo pipefail
 LFS="${LFS:-/lfs}"
 DISK_DEVICE="${DISK_DEVICE:-/dev/sdb}"
 LOGIN="${LOGIN:-anajmi}"
-HOSTNAME_LFS="${HOSTNAME_LFS:-anajmi}"
+HOSTNAME_LFS="${HOSTNAME_LFS:-${LOGIN}}"
 KVER="${KVER:-7.1.8}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 2)}"
 TERM_LFS="${TERM:-linux}"
@@ -30,7 +30,7 @@ Configuration defaults (override with environment variables):
   DISK_DEVICE=/dev/sdb     second VirtualBox disk (verify with lsblk!)
   LOGIN=anajmi             final LFS login created inside the target system
   HOSTNAME_LFS=anajmi      target hostname
-  KVER=7.1.8               Linux kernel source version
+  KVER=7.1.8               Linux kernel version (expected binary: /boot/vmlinuz-${KVER}-${LOGIN})
   JOBS=$(nproc 2>/dev/null || echo 2)                   parallel build jobs
 
 Commands:
@@ -1157,31 +1157,35 @@ chapter10_install() {
 set -Eeuo pipefail
 command -v make >/dev/null || { echo 'make missing in LFS; Chapter 8 is incomplete.' >&2; exit 1; }
 command -v grub-install >/dev/null || { echo 'grub-install missing in LFS; install LFS Chapter 8 GRUB first.' >&2; exit 1; }
-[[ -f "/sources/linux-$KVER.tar.xz" ]] || { echo "Missing /sources/linux-$KVER.tar.xz" >&2; exit 1; }
-mkdir -p /usr/src
-rm -rf "/usr/src/linux-$KVER"
-tar -xf "/sources/linux-$KVER.tar.xz" -C /usr/src
-cd "/usr/src/linux-$KVER"
-make mrproper
-make defconfig
-scripts/config --disable LOCALVERSION_AUTO
-scripts/config --set-str LOCALVERSION "-$LOGIN"
-scripts/config --enable DEVTMPFS
-scripts/config --enable DEVTMPFS_MOUNT
-scripts/config --enable EXT4_FS
-scripts/config --enable ATA
-scripts/config --enable ATA_PIIX
-scripts/config --enable SATA_AHCI
-scripts/config --enable SCSI
-scripts/config --enable BLK_DEV_SD
-scripts/config --enable E1000
-scripts/config --enable E1000E
-make olddefconfig
-make -j"$JOBS"
-make modules_install
-install -Dm0644 arch/x86/boot/bzImage "/boot/vmlinuz-$KVER-$LOGIN"
-install -Dm0644 System.map "/boot/System.map-$KVER-$LOGIN"
-install -Dm0644 .config "/boot/config-$KVER-$LOGIN"
+
+if [[ ! -f "/boot/vmlinuz-$KVER-$LOGIN" ]]; then
+  [[ -f "/sources/linux-$KVER.tar.xz" ]] || { echo "Missing /sources/linux-$KVER.tar.xz" >&2; exit 1; }
+  mkdir -p /usr/src
+  rm -rf "/usr/src/linux-$KVER"
+  tar -xf "/sources/linux-$KVER.tar.xz" -C /usr/src
+  cd "/usr/src/linux-$KVER"
+  make mrproper
+  make defconfig
+  scripts/config --disable LOCALVERSION_AUTO
+  scripts/config --set-str LOCALVERSION "-$LOGIN"
+  scripts/config --enable DEVTMPFS
+  scripts/config --enable DEVTMPFS_MOUNT
+  scripts/config --enable EXT4_FS
+  scripts/config --enable ATA
+  scripts/config --enable ATA_PIIX
+  scripts/config --enable SATA_AHCI
+  scripts/config --enable SCSI
+  scripts/config --enable BLK_DEV_SD
+  scripts/config --enable E1000
+  scripts/config --enable E1000E
+  make olddefconfig
+  make -j"$JOBS"
+  make modules_install
+  install -Dm0644 arch/x86/boot/bzImage "/boot/vmlinuz-$KVER-$LOGIN"
+  install -Dm0644 System.map "/boot/System.map-$KVER-$LOGIN"
+  install -Dm0644 .config "/boot/config-$KVER-$LOGIN"
+fi
+
 cat > /etc/os-release <<OSREL
 NAME="$LOGIN-linux"
 VERSION="1.0"

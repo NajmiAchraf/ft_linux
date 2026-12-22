@@ -606,7 +606,8 @@ pkg_groff() { PAGE=${PAGE:-A4} ./configure --prefix=/usr; make; make install; }
 pkg_grub() {
     unset {C,CPP,CXX,LD}FLAGS
     echo depends bli part_gpt > grub-core/extra_deps.lst
-    std --sysconfdir=/etc --disable-efiemu --disable-werror
+    TARGET_LDFLAGS="-Wl,--no-rosegment,--build-id=none" \
+        std --sysconfdir=/etc --disable-efiemu --disable-werror
     if [[ -e /etc/bash_completion.d/grub ]]; then
         mv -v /etc/bash_completion.d/grub /usr/share/bash-completion/completions
     fi
