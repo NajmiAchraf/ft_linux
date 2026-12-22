@@ -1142,14 +1142,32 @@ chapter10_install() {
   root_partuuid="$(blkid -s PARTUUID -o value "$ROOT_PART")"
   boot_uuid="$(blkid -s UUID -o value "$BOOT_PART")"
   [[ -n "$root_partuuid" && -n "$boot_uuid" ]] || fail 'Could not read root PARTUUID or boot UUID.'
+
+  cleanup_ch10_mounts() {
+    set +e
+    local p
+    for p in run sys proc dev; do
+      if mountpoint -q "$LFS/$p"; then
+        umount -R "$LFS/$p" 2>/dev/null || umount -Rl "$LFS/$p" 2>/dev/null || true
+      fi
+    done
+  }
+
+  # Clean up any leftover submounts from an earlier interrupted run
+  cleanup_ch10_mounts
+
   local vfs=(dev proc sys run) p
-  for p in "${vfs[@]}"; do mkdir -p "$LFS/$p"; mountpoint -q "$LFS/$p" && fail "$LFS/$p is already mounted."; done
-  cleanup_ch10_mounts() { set +e; for p in run sys proc dev; do mountpoint -q "$LFS/$p" && umount -R "$LFS/$p"; done; }
+  for p in "${vfs[@]}"; do
+    mkdir -p "$LFS/$p"
+    mountpoint -q "$LFS/$p" && fail "$LFS/$p is still mounted and busy."
+  done
+
   trap cleanup_ch10_mounts EXIT INT TERM
   mount --rbind /dev "$LFS/dev"; mount --make-rslave "$LFS/dev"
   mount -t proc proc "$LFS/proc"
   mount --rbind /sys "$LFS/sys"; mount --make-rslave "$LFS/sys"
   mount -t tmpfs tmpfs "$LFS/run"
+
   info 'Chapter 10: building the kernel and installing GRUB inside the target LFS system.'
   chroot "$LFS" /usr/bin/env -i HOME=/root TERM="$TERM_LFS" PATH=/usr/bin:/usr/sbin \
     LOGIN="$LOGIN" HOSTNAME_LFS="$HOSTNAME_LFS" KVER="$KVER" JOBS="$JOBS" \
