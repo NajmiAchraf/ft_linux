@@ -607,7 +607,9 @@ pkg_grub() {
     unset {C,CPP,CXX,LD}FLAGS
     echo depends bli part_gpt > grub-core/extra_deps.lst
     std --sysconfdir=/etc --disable-efiemu --disable-werror
-    mv -v /etc/bash_completion.d/grub /usr/share/bash-completion/completions
+    if [[ -e /etc/bash_completion.d/grub ]]; then
+        mv -v /etc/bash_completion.d/grub /usr/share/bash-completion/completions
+    fi
 }
 
 pkg_iproute2() {
