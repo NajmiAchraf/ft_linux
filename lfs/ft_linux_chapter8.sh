@@ -519,7 +519,8 @@ pkg_sqlite() {      # present in the 13.1 list (not in the 12.4 text): BLFS-styl
 }
 
 pkg_python() {
-    CPPFLAGS="${CPPFLAGS:-} -DOPENSSL_NO_TLS1_METHOD -DOPENSSL_NO_TLS1_1_METHOD -DOPENSSL_NO_TLS1_2_METHOD" \
+    patches Python
+
     ./configure --prefix=/usr \
                 --enable-shared \
                 --with-system-expat \
@@ -547,6 +548,8 @@ EOF
             -xvf "${docs[0]}"
     fi
 }
+
+
 
 pkg_ninja() {
     export NINJAJOBS=${NINJAJOBS:-4}
