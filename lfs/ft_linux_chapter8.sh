@@ -640,11 +640,13 @@ pkg_tar() {
 }
 
 pkg_texinfo() {
-    sed 's/! $output_file eq/$output_file ne/' -i tp/Texinfo/Convert/*.pm
+    if compgen -G "tp/Texinfo/Convert/*.pm" >/dev/null; then
+        sed 's/! $output_file eq/$output_file ne/' -i tp/Texinfo/Convert/*.pm
+    fi
     std
     make TEXMF=/usr/share/texmf install-tex
     pushd /usr/share/info
-        rm -v dir
+        rm -fv dir
         for f in *; do install-info "$f" dir 2>/dev/null || true; done
     popd
 }
