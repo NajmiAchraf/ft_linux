@@ -1,265 +1,334 @@
-# ft_linux: corrected LFS 13.1-systemd workflow (VirtualBox x86_64)
+# ft_linux: LFS 13.1-systemd on VirtualBox (x86_64, legacy BIOS)
 
-This package reorganizes the supplied `setup(3).sh` notes into a safe, repeatable host/disk/chroot workflow. It uses the supplied `README_aceyzz.md` as a reference for the overall VM + second-disk + mount + source-check approach, but does **not** copy its ARM64/SysV commands into this x86_64/systemd build.
+Builds a bootable Linux From Scratch system onto a **second VirtualBox disk (VDI)** from an Ubuntu/Debian build VM.
+The project is exactly three files, kept in the same folder:
 
-## What this package does and does not do
+| File | Role |
+|---|---|
+| `setup.sh` | dispatcher: disk, sources, chapters 5-7, 9, 10, mounts, chroot. The chapter 5/6 worker is embedded. |
+| `ft_linux_chapter8.sh` | Chapter 8 (final system packages). `setup.sh build-chapter8` copies it to `/root/.ft-linux-chapter8.sh` in the target and runs it in the chroot. |
+| `README.md` | this guide |
 
-`setup.sh` automates:
+Decisions: Ubuntu x86_64 build VM; LFS root `/lfs`; target disk layout p1 1 GiB ext4 `/boot`, p2 2 GiB swap, p3 rest ext4 `/`
+(MBR, GRUB `i386-pc`, **EFI disabled** in VirtualBox); temporary host account `lfs` (chapters 5-6 only, not a sudoer);
+final login `anajmi` and hostname `anajmi` (defaults), created **inside** the new system in chapter 10;
+kernel `7.1.8` -> `/boot/vmlinuz-7.1.8-anajmi`, sources in `/usr/src/kernel-7.1.8`.
 
-- host prerequisite installation/checking on Ubuntu or Debian;
-- identifying and preparing a **second VirtualBox virtual disk**;
-- an MBR/BIOS partition layout and mounting it at `/lfs`;
-- downloading and MD5-checking the official LFS 13.1-systemd source set;
-- creating the temporary host-side `lfs` account and its build environment;
-- automatically building all official LFS 13.1-systemd Chapter 5 packages as `lfs` (Binutils pass 1, GCC pass 1, Linux API headers, Glibc, and Libstdc++);
-- automatically building all official LFS 13.1-systemd Chapter 6 packages as `lfs` (M4 through GCC pass 2);
-- recording per-package completion markers and build logs so a failed stage can be resumed without rebuilding packages already completed;
-- checking the Chapter 6 toolchain before chroot;
-- entering chroot with `/dev`, `/proc`, `/sys`, and `/run` mounted and reliably cleaning them up;
-- checking that the final Chapter 8 system is installed;
-- final `/etc/fstab`, network, hostname and locale setup, kernel compilation, GRUB installation, and creation of the permanent LFS login **inside the target LFS system**.
+---
 
-It automatically compiles Chapters 5 and 6 from the official LFS 13.1-systemd instructions. Chapters 7-9 remain book-guided: the supplied `setup(3).sh` contains incomplete material there, and Chapter 8 in that file is only a package list, not the package build instructions. Follow the matching official LFS book for those later chapters. The automation does not claim to build the complete OS by itself.
+## 0. Golden rules
 
-## Target layout
+1. Work as **root** in one shell (`sudo -i`). Re-export the variables (section 2) in every new shell.
+2. Run **one** `setup.sh` command at a time.
+3. `disk-prepare` erases a whole disk. Never run it to "resume".
+4. After `Ctrl+C`, a crash or before shutting down: `./setup.sh umount`.
+5. Take backups after chapter 7 and after chapter 8 (section 9).
+6. Never run an old notes file such as `setup(3).sh`.
 
-Use a second VDI, separate from the Ubuntu build VM's system disk. Recommended size: 40-64 GB.
+---
 
-| Partition | Size | Filesystem | Mount |
-|---|---:|---|---|
-| 1 | 1 GiB | ext4 | `/lfs/boot` |
-| 2 | 2 GiB | swap | swap |
-| 3 | remaining space | ext4 | `/lfs` |
-
-The helper creates an MBR/DOS partition table and installs GRUB for **legacy BIOS**. In VirtualBox, leave **Enable EFI** disabled for this layout. Use a SATA controller with the new VDI attached. The common VirtualBox Intel PRO/1000 adapter is supported by the kernel configuration prepared by the finalizer.
-
-## 1. Configure VirtualBox
+## 1. VirtualBox preparation
 
 1. Power off the Ubuntu build VM.
-2. Open **Settings → Storage**.
-3. Add a second virtual hard disk (VDI), dynamically allocated, 40-64 GB.
-4. Keep the existing Ubuntu disk attached. Do not replace it.
-5. Start Ubuntu and open a terminal.
-
-Become root once for the host and disk operations:
+2. Settings -> Storage: add a **second** dynamically allocated VDI, 40-64 GB (keep the Ubuntu disk).
+3. Give the build VM 4+ CPUs and 6+ GB RAM (chapter 8 takes hours; more cores = faster).
+4. Boot Ubuntu, then:
 
 ```bash
 sudo -i
+cd /path/to/ft_linux          # folder with setup.sh and ft_linux_chapter8.sh
+chmod +x setup.sh ft_linux_chapter8.sh
 ```
 
-Extract this package somewhere convenient, then `cd` into its directory. For example:
+---
+
+## 2. Variables (every new root shell)
 
 ```bash
-cd /path/to/ft-linux-corrected
+export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export LFS=/lfs
+export DISK_DEVICE=/dev/sdb        # WHOLE second disk: verify with lsblk, it may be sdc!
+export LOGIN=anajmi                # final user; also kernel suffix
+export HOSTNAME_LFS=anajmi         # hostname (subject: your 42 login)
+export KVER=7.1.8
+export JOBS="$(nproc)"
 ```
 
-## 2. Identify the second disk, do not guess
+Check the disk before anything destructive:
 
 ```bash
-./setup.sh host-check
 ./setup.sh disk-list
+lsblk -o NAME,PATH,SIZE,TYPE,FSTYPE,MOUNTPOINTS,MODEL
 ```
 
-Read the output carefully. Find the new disk by its size/model and confirm it is the additional VDI. It may be `/dev/sdb`, but that is not guaranteed. Do not pass a partition such as `/dev/sdb1`; pass the whole disk such as `/dev/sdb`.
+---
 
-Install host packages if required:
+## 3. Full build from scratch (new empty VDI)
 
 ```bash
-./setup.sh host-deps
 ./setup.sh host-check
+./setup.sh host-deps
+./setup.sh host-check                      # must be clean now
+./setup.sh disk-prepare "$DISK_DEVICE"     # DESTRUCTIVE: type the ERASE /dev/... confirmation
+./setup.sh sources                         # download + MD5 check into /lfs/sources (resumable)
+./setup.sh prepare                         # layout + temporary 'lfs' user
+./setup.sh build-chapter5                  # cross toolchain
+./setup.sh build-chapter6                  # temporary tools
+./setup.sh check-toolchain                 # must pass before chroot
+./setup.sh build-chapter7                  # chroot tools
 ```
 
-## 3. Prepare the second disk
-
-**DESTRUCTIVE:** this erases the selected disk completely. The script refuses to operate on the disk containing the running host root filesystem and requires you to type the exact confirmation string.
-
-Example only, after verifying that `/dev/sdb` is the new empty VDI. Export the selected disk once so later commands use the same device:
+Backup now (section 9), then:
 
 ```bash
-export DISK_DEVICE=/dev/sdb
-./setup.sh disk-prepare "$DISK_DEVICE"
-```
-
-The script partitions, formats, mounts root at `/lfs`, boot at `/lfs/boot`, and enables swap. Keep `DISK_DEVICE` exported in this root shell. The helper verifies that `/lfs` is really mounted from that selected disk before downloading or building anything. Verify:
-
-```bash
-lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS
-findmnt /lfs
-findmnt /lfs/boot
-swapon --show
-```
-
-Expected: `/lfs` is the root partition on the second VDI, and `/lfs/boot` is its first partition. **All LFS build output now goes onto the second VDI, not into the current Ubuntu filesystem.**
-
-If you reboot the build VM, remount the same disk with:
-
-```bash
-./setup.sh mount
-```
-
-The exported `DISK_DEVICE` remains set in this root shell. If you open a new shell, export it again with the actual disk path you identified.
-
-## 4. Download sources and prepare the temporary build account
-
-```bash
-./setup.sh sources
-./setup.sh prepare
-passwd lfs
-```
-
-The `lfs` account is a temporary, unprivileged **account on the Ubuntu build VM**. It is only for Chapters 5 and 6. It is not the final LFS login and it must not be given sudo privileges.
-
-You do not need to enter the `lfs` shell manually for the automated build. The setup script launches the build worker as the unprivileged `lfs` account itself. You can still enter it with `./setup.sh enter-lfs` if you want to inspect the environment manually, but exit back to the root shell before starting the automated stages.
-
-Check the environment manually if needed:
-
-```bash
-su - lfs
-echo "$LFS"
-echo "$LFS_TGT"
-echo "$MAKEFLAGS"
-exit
-```
-
-Expected values resemble `/lfs`, `x86_64-lfs-linux-gnu`, and `-jN`.
-
-## 5. Automatically build Chapters 5 and 6
-
-Run these commands from the same **root shell** where `DISK_DEVICE` is exported. Do not run them as `lfs` and do not use `sudo` from the `lfs` account:
-
-```bash
-./setup.sh build-chapter5
-./setup.sh build-chapter6
-./setup.sh check-toolchain
-```
-
-The script performs the official LFS 13.1-systemd package steps in order. It runs the compilers and installs as the unprivileged host-side `lfs` account, not as root. The build logs are saved under `/lfs/logs/`, and completed package markers are saved under `/lfs/.ft-linux-build-state/`. If a package fails, the stage stops and reports the log location. Fix the cause, then rerun the same command. Packages with completion markers are skipped.
-
-The two automated stages cover:
-
-- **Chapter 5:** Binutils pass 1, GCC pass 1, Linux API headers, Glibc and its toolchain sanity checks, and Libstdc++.
-- **Chapter 6:** M4, Ncurses, Bash, Coreutils, Diffutils, File, Findutils, Gawk, Grep, Gzip, Make, Patch, Sed, Tar, Xz, Binutils pass 2, and GCC pass 2.
-
-Official instructions used: <https://www.linuxfromscratch.org/lfs/view/13.1-systemd/chapter05/chapter05.html> and <https://www.linuxfromscratch.org/lfs/view/13.1-systemd/chapter06/chapter06.html>.
-
-If this fails, do not proceed. In particular, `/lfs/usr/bin/env` is installed by the Chapter 6 Coreutils build. If it is absent, Chapter 6 is incomplete or was installed to a different `$LFS` path.
-
-## 6. Enter the LFS chroot for Chapters 7 and 8
-
-From the Ubuntu host root shell:
-
-```bash
-./setup.sh chroot
-```
-
-The prompt changes to `(lfs chroot)`. Commands entered at this prompt run inside the target LFS filesystem. Continue with the official book:
-
-- Chapter 7: finish temporary tools and clean up `/tools` as instructed.
-- Chapter 8: install **every** final base-system package, including Systemd, GRUB, Coreutils, Bash, GCC, Glibc, E2fsprogs, and the other listed packages.
-- Chapter 9: perform the LFS configuration steps that apply to this system.
-
-When done, leave the chroot with:
-
-```bash
-exit
-```
-
-The helper unmounts only the virtual filesystems it mounted (`dev`, `proc`, `sys`, `run`). It leaves `/lfs` and `/lfs/boot` mounted.
-
-### Important correction to the old notes
-
-Do **not** use `exec /usr/bin/bash --login` at the point where the old file creates the tester account. `exec` replaces the current chroot shell. When that shell exits, you are back on Ubuntu, so the subsequent Chapter 7 commands can accidentally run against the host. Use a normal nested shell (`/usr/bin/bash --login`) if you need to refresh the prompt, or simply continue in the existing chroot shell.
-
-Also, the old Chapter 8 section contains only package names. A list is not a build. You must complete the official Chapter 8 package instructions before proceeding.
-
-## 7. Check and finalize the bootable LFS disk
-
-From the Ubuntu root shell:
-
-```bash
+./setup.sh build-chapter8                  # the long one
 ./setup.sh check-final
 ```
 
-This checks for the final systemd system, shell, env, GRUB installer, and kernel source archive. If anything is missing, return to chroot and complete the relevant official LFS chapter.
-
-Then:
+Backup again, then:
 
 ```bash
-./setup.sh finalize
-```
-
-The finalizer:
-
-1. Writes `/etc/fstab` using filesystem UUIDs.
-2. Configures DHCP through `systemd-networkd` and `systemd-resolved`.
-3. Sets hostname, hosts, locale and a persistent tty1 prompt.
-4. Builds a kernel from `/sources/linux-7.1.8.tar.xz` with built-in support for ext4, VirtualBox's common SATA/AHCI storage path and Intel e1000 networking.
-5. Installs the kernel and GRUB **inside `/lfs`**, targeting the second VDI only.
-6. Removes the temporary `tester` account if it exists.
-7. Creates the permanent user (default `anajmi`) inside LFS, then prompts for that user's password and the LFS root password.
-
-The permanent user is not created on Ubuntu. The temporary host-side `lfs` account remains on Ubuntu for build work.
-
-## 8. Shut down and boot the new distribution
-
-```bash
-sync
+./setup.sh build-chapter9                  # fstab, network, hostname, locale
+./setup.sh build-chapter10                 # kernel, GRUB, user creation (asks passwords)
+./setup.sh check-final
 ./setup.sh umount
 ```
 
-In VirtualBox, create a **new VM** (or clone the build VM configuration) and attach the VDI you built as its boot disk. Do not attach the Ubuntu build disk as the first boot disk.
+`./setup.sh finalize` = chapter 9 then chapter 10.
 
-Suggested settings:
-
-- Type: Linux, 64-bit.
-- System → Motherboard: EFI disabled; Hard Disk first.
-- Storage: attach the LFS VDI to SATA.
-- Network: Intel PRO/1000 MT Desktop (82540EM), NAT initially.
-- RAM: 2-4 GB minimum for a basic console boot.
-
-Start the VM. GRUB should load the LFS kernel and present a login prompt. Log in with the permanent user and password you created in the finalization step.
-
-## 9. Troubleshooting
-
-### `lfs is not a sudoer`
-
-Expected. `lfs` is intentionally unprivileged. Exit to the Ubuntu administrator account and use `sudo -i` there. Do not add `lfs` to sudoers.
-
-### `chroot: command not found`
-
-Run `./setup.sh host-deps` from Ubuntu root. The host `chroot` comes from Ubuntu's `coreutils`; the LFS `chroot` utility is not used to enter LFS.
-
-### `chroot: /usr/bin/env: not a directory` or `No such file or directory`
-
-The command must have the root directory between `chroot` and the command:
+**Continuing an existing build** (chapters 5-6 already done): do **not** run `disk-prepare`, `prepare`, `build-chapter5`
+or `build-chapter6` again. Start with:
 
 ```bash
-chroot /lfs /usr/bin/env -i ...
+./setup.sh mount "$DISK_DEVICE"
+./setup.sh check-toolchain
 ```
 
-Use `./setup.sh chroot`, which builds the correct command. If it reports missing `/lfs/usr/bin/env`, complete Chapter 6 Coreutils first. Do not create a fake symlink to the host's `env`.
+and continue with the next chapter.
 
-### `/lfs/usr/bin` is empty or nearly empty
+---
 
-The cross-toolchain build is not the final operating system. Verify that Chapters 5 and 6 were built with `LFS=/lfs`, then complete Chapter 6 Coreutils and Bash. Do not restore `lfs-temp-tools-13.1-systemd.tar.xz` and treat it as a completed Chapter 8 system.
+## 4. What each stage does
 
-### No boot / kernel cannot find root filesystem
+| Stage | Result | Resume behaviour |
+|---|---|---|
+| `host-deps` / `host-check` | host packages and tool versions | idempotent |
+| `disk-prepare` | MBR table, ext4 `/boot`, swap, ext4 `/`, mounted on `/lfs` | destructive, run once |
+| `sources` | official 13.1-systemd list, `wget --continue`, MD5 verified | re-run fetches only what is missing |
+| `prepare` | `$LFS` tree, user `lfs`, its `.bashrc` | idempotent, run once |
+| `build-chapter5/6` | run as `lfs`; markers in `/lfs/.ft-linux-build-state/`, logs in `/lfs/logs/` | finished packages skipped |
+| `build-chapter7` | chroot tree, essential files, `tester` user, gettext/bison/perl/python/texinfo/util-linux, cleanup, `/tools` removed | safe to re-run, rebuilds all of it (short) |
+| `build-chapter8` | runs `ft_linux_chapter8.sh` in the chroot | per package, see below |
+| `build-chapter9` | `/etc/fstab` (UUIDs), systemd-networkd DHCP, hostname, hosts, locale, tty1 getty, `/etc/shells`, resolver link | marker `chapter9.done` |
+| `build-chapter10` | kernel built from `linux-$KVER.tar.xz`, moved to `/usr/src/kernel-$KVER`, installed as `/boot/vmlinuz-$KVER-$LOGIN`, `grub.cfg` (boot UUID + root PARTUUID), `grub-install --target=i386-pc` on the target disk, `tester` removed, user `$LOGIN` created, passwords asked | skips the kernel build if the kernel is already installed |
+| `check-final` | verifies the final system and its pieces | read-only |
+| `chroot` | interactive shell in the target; mounts removed on exit | - |
 
-Check that VirtualBox EFI is disabled, the LFS VDI is first in boot order, the VDI is connected to SATA/AHCI, and the kernel has `ATA`, `ATA_PIIX`, `SATA_AHCI`, `SCSI`, `BLK_DEV_SD`, and `EXT4_FS` built in (`=y`, not modules). Check `grub.cfg` uses the root partition's PARTUUID and the boot filesystem UUID.
+### Chapter 8 in detail
 
-### No network after boot
+* Packages are built in book order, **without test suites** and without stripping.
+* No versions are hard-coded: tarballs and patches are found by glob in `/lfs/sources` (Python's patch is applied with
+  `patches Python`).
+* Edition detection: a `sysvinit-*` tarball selects the SysV recipe set (udev only, Sysklogd, SysVinit); otherwise (13.1
+  systemd list) full Systemd and D-Bus are built. Optional packages with no tarball are skipped with a warning.
+* State inside the target: `/var/lib/ft-linux/chapter8.done` (one key per finished package).
+  Logs: `/var/log/ft-linux-ch8/<package-key>.log`. From the host: `/lfs/var/lib/ft-linux/` and `/lfs/var/log/ft-linux-ch8/`.
+* Manual run (optional, e.g. to watch it live): `./setup.sh chroot`, then `/root/.ft-linux-chapter8.sh`
+  (copied there by `build-chapter8`; if it is missing, run `./setup.sh build-chapter8` once or copy the file yourself), then `exit`.
 
-Use an Intel PRO/1000 adapter in VirtualBox. The helper enables `systemd-networkd` and `systemd-resolved` and installs a DHCP `.network` file. Check `ip link`, `networkctl`, and `journalctl -u systemd-networkd` from the LFS console.
+---
 
-## 10. GUI / GNOME
+## 5. Stop now, continue later
 
-The base system produced here is intentionally console-only. GNOME is a desktop environment, not an X server. A graphical desktop needs the BLFS stack (graphics libraries, Mesa, Xorg or Wayland components, D-Bus/session integration, audio, fonts, a display manager, and GNOME itself). Do not bolt an unverified GNOME command onto the base finalizer.
+* Between stages there is nothing to do: everything is on the VDI.
+* Interrupted a stage: press `Ctrl+C` once, wait, then `./setup.sh umount`. The package that was running restarts from
+  scratch next time; finished ones are skipped.
+* New day / new shell / after reboot:
 
-After the first successful boot, follow the matching BLFS 13.1-systemd book: <https://www.linuxfromscratch.org/blfs/view/13.1-systemd/>. Start with Xorg or Wayland and a lightweight desktop if you want to validate graphics before attempting GNOME.
+```bash
+sudo -i
+cd /path/to/ft_linux
+# re-export the variables of section 2
+lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS      # disk letters can change when disks are added/removed
+./setup.sh mount "$DISK_DEVICE"
+./setup.sh build-chapterN                  # the stage you were in
+```
 
-## Source alignment
+* Before powering off the build VM: `./setup.sh umount` and `sync`.
 
-- Main build: **LFS 13.1-systemd**, x86_64, matching the versions in the supplied `setup(3).sh` notes.
-- Reference README: **ARM64 and SysV**, based on an older ARM64 book and UTM/virtio. Its ideas about a second disk, mount persistence, source checksums and separating host/root work are useful, but its architecture, package versions, wget list, init system and device names are not directly interchangeable with this VirtualBox x86_64/systemd build.
-- Official LFS book: <https://www.linuxfromscratch.org/lfs/view/13.1-systemd/index.html>
-- Official BLFS book: <https://www.linuxfromscratch.org/blfs/view/13.1-systemd/>
+---
+
+## 6. A stage failed: diagnose and retry
+
+1. Find the **first** error, not the last line:
+   * chapters 5/6: `ls -t /lfs/logs | head`, then `less /lfs/logs/<newest>`
+   * chapter 8: `ls -t /lfs/var/log/ft-linux-ch8 | head`, then `less` the newest log
+2. Fix the cause. `./setup.sh umount`. Re-run the same command.
+
+| Symptom | Fix |
+|---|---|
+| `No space left on device` | `df -h /lfs`; free space or enlarge the VDI (section 10) |
+| missing archive / `no tarball for ...` | `./setup.sh mount "$DISK_DEVICE"`, `./setup.sh sources` |
+| `... is already mounted` / `target is busy` | `./setup.sh umount`; if still busy `fuser -vm /lfs`, leave chroot shells |
+| VM froze or was powered off mid-build | `e2fsck` (section 8), mount, re-run the stage |
+| `Syntax error in ...chapter8.sh` | `bash -n ft_linux_chapter8.sh`, fix the edit |
+| package fails only on the 13.1 sources | compare its `pkg_*` function in `ft_linux_chapter8.sh` with the LFS 13.1 page, fix, re-run |
+| `lfs is not a sudoer` | expected: `lfs` is intentionally unprivileged; use root for `setup.sh` |
+| `chroot: command not found` | `./setup.sh host-deps` |
+| `/lfs/usr/bin/env` missing | chapter 6 Coreutils incomplete: re-run `build-chapter6`, do not fake the file |
+
+Inspect the target at any time: `./setup.sh chroot` ... `exit`.
+
+---
+
+## 7. Redo something on purpose
+
+**One package, chapters 5/6** (delete its marker, then re-run the chapter):
+
+```bash
+ls /lfs/.ft-linux-build-state/
+rm /lfs/.ft-linux-build-state/<marker>.done
+./setup.sh build-chapter6
+```
+
+If later packages depend on it, delete their markers too.
+
+**One package, chapter 8:**
+
+```bash
+cat /lfs/var/lib/ft-linux/chapter8.done            # keys look like gcc-_0-9__
+sed -i '/^gcc-_0-9__$/d' /lfs/var/lib/ft-linux/chapter8.done
+./setup.sh build-chapter8
+```
+
+**All of chapter 8** (best after restoring the chapter-7 backup):
+
+```bash
+rm -f /lfs/var/lib/ft-linux/chapter8.done
+./setup.sh build-chapter8
+```
+
+**Chapters 9 and 10:**
+
+```bash
+rm -f /lfs/var/lib/ft-linux/chapter9.done /lfs/var/lib/ft-linux/chapter10.done
+./setup.sh build-chapter9 && ./setup.sh build-chapter10
+```
+
+To rebuild only the kernel: remove `/lfs/boot/vmlinuz-$KVER-$LOGIN`, then `./setup.sh build-chapter10`.
+
+**Everything from zero:** `./setup.sh umount`, then section 3 from `disk-prepare`. This destroys the VDI contents; copy
+`/lfs/sources` somewhere first if you want to keep the downloads.
+
+---
+
+## 8. Corruption handling
+
+* **Bad / truncated source archive** (MD5 error, `tar: unexpected end of file`):
+  `rm /lfs/sources/<file>; ./setup.sh sources`.
+* **Filesystem errors on the LFS disk** (after a crash): never repair while mounted.
+
+```bash
+./setup.sh umount
+e2fsck -f ${DISK_DEVICE}3      # root
+e2fsck -f ${DISK_DEVICE}1      # /boot
+./setup.sh mount "$DISK_DEVICE"
+```
+
+* **Disk letter changed** (`sdb` -> `sdc`): check `lsblk`, then `export DISK_DEVICE=/dev/sdc`.
+* **Suspicious or half-installed system** (chapter 7 or 8): restore the backup of section 9 and re-run the chapter.
+* **Stale mounts**: `./setup.sh umount`, then `findmnt | grep /lfs` must show only `/lfs` and `/lfs/boot`.
+
+---
+
+## 9. Backups
+
+With no chroot open:
+
+```bash
+./setup.sh umount; ./setup.sh mount "$DISK_DEVICE"
+cd /lfs
+tar --exclude=./sources -cJpf ~/lfs-after-ch7.tar.xz .      # same idea after chapter 8: lfs-after-ch8.tar.xz
+```
+
+Restore:
+
+```bash
+./setup.sh mount "$DISK_DEVICE"
+cd /lfs && rm -rf ./* ./.[!.]*
+tar -xpf ~/lfs-after-ch7.tar.xz
+./setup.sh sources                      # the backup excluded /lfs/sources
+```
+
+Whole-disk backup (fastest rollback): power off the VM and clone the VDI
+(`VBoxManage clonemedium disk lfs.vdi lfs-backup.vdi`).
+Submission checksum required by the subject: `shasum < disk.vdi`. Keep the VDI for the defense.
+
+---
+
+## 10. VDI too small
+
+Power off, `VBoxManage modifymedium disk lfs.vdi --resize 61440`, then from the build VM with the LFS disk unmounted
+grow partition 3 (`parted`/`growpart`) and `resize2fs ${DISK_DEVICE}3`. Back up first.
+
+---
+
+## 11. Boot the new distribution
+
+Shut the build VM down. Create a **new** VM: Linux 64-bit, 2-4 GB RAM, **EFI disabled**, SATA controller with the LFS
+VDI as the first/only disk, network Intel PRO/1000 MT Desktop (82540EM), NAT. Start it, wait for GRUB, log in as
+`anajmi` (or root) with the passwords entered in chapter 10.
+
+Offline fixes (wrong password, bad grub.cfg): boot the Ubuntu build VM with the LFS VDI as a second disk,
+`./setup.sh mount "$DISK_DEVICE"`, `./setup.sh chroot`, fix, `exit`, `./setup.sh umount`.
+
+| Symptom | Cause / fix |
+|---|---|
+| "No bootable medium" | EFI enabled in the VM, or the LFS VDI not first in boot order |
+| `rescue>` prompt | GRUB not installed: rerun `build-chapter10` from the build VM |
+| kernel panic, root not found | `ATA`, `SATA_AHCI`, `SCSI`, `BLK_DEV_SD`, `EXT4_FS` must be `=y`; check PARTUUID/UUID in `/boot/grub/grub.cfg` with `blkid` |
+| no network | use the Intel PRO/1000 adapter; `networkctl`, `journalctl -u systemd-networkd` |
+| `tester` or unexpected users | chapter 10 removes `tester`; check `getent passwd` |
+
+---
+
+## 12. Final checklist (subject)
+
+Run inside the booted system:
+
+```bash
+uname -r                      # 7.1.8-anajmi  (kernel version contains your login)
+hostname                      # your 42 login
+ls -l /boot                   # vmlinuz-7.1.8-anajmi (name: vmlinuz-<version>-<login>)
+ls /usr/src                   # kernel-7.1.8
+lsblk -f                      # >= 3 partitions: /, /boot, swap
+systemctl status systemd-udevd   # kernel module loader (udev)
+systemctl --version           # central init/management (systemd)
+ip a; ping -c1 linuxfromscratch.org   # internet
+```
+
+Optional package presence tests (from the repo): copy `ft_linux_basic.sh` / `ft_linux_others.sh` into the VM and run
+them. `ft_linux_others.sh` also greps for tools that the 13.1-systemd package list does not contain (see section 13).
+
+For the defense: `shasum < disk.vdi`, keep the VDI.
+
+---
+
+## 13. Known gaps (read before the defense)
+
+* The subject lists **Check, Intltool, XML::Parser, Sysklogd, Sysvinit** and requires **curl or wget** to download sources.
+  The 13.1-systemd list has no Sysvinit/Sysklogd (systemd is the central manager), and no Check/Intltool/XML::Parser.
+  Put their tarballs into `/lfs/sources` *before* `build-chapter8` and the script builds XML::Parser and Intltool by itself;
+  Check and curl/wget are built after the first boot (BLFS):
+
+  1. download the tarballs on the build VM into `/lfs/sources` (or with `wget` inside LFS once available);
+  2. `./setup.sh chroot` and build in this order: libunistring, libidn2, libpsl, libtasn1, p11-kit, make-ca, wget, curl
+     (BLFS pages for 13.1-systemd give the exact commands; they depend on OpenSSL, which is 4.x in 13.1: if a package
+     fails on removed OpenSSL APIs, look for a BLFS patch/flag as done for Python).
+* **GUI / GNOME**: not part of this build. GNOME is BLFS (Xorg or Wayland, Mesa, fonts, D-Bus session, display manager,
+  GNOME itself: hundreds of packages). After the first successful boot and a VDI backup, follow the BLFS 13.1-systemd
+  book; validate Xorg with a light window manager before attempting GNOME.
+* `bash -n` and `help` checks are syntax checks only: the full build must be validated on your VM.
+
+References: LFS 13.1-systemd <https://www.linuxfromscratch.org/lfs/view/13.1-systemd/> ,
+BLFS <https://www.linuxfromscratch.org/blfs/view/13.1-systemd/>
