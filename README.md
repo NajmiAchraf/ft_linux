@@ -36,7 +36,7 @@ kernel `7.1.8` -> `/boot/vmlinuz-7.1.8-anajmi`, sources in `/usr/src/kernel-7.1.
 
 ```bash
 sudo -i
-cd /path/to/ft_linux          # folder with setup.sh and ft_linux_chapter8.sh
+cd /path/to/ft_linux/src          # folder with setup.sh and ft_linux_chapter8.sh
 chmod +x setup.sh ft_linux_chapter8.sh
 ```
 
@@ -147,7 +147,7 @@ and continue with the next chapter.
 
 ```bash
 sudo -i
-cd /path/to/ft_linux
+cd /path/to/ft_linux/src
 # re-export the variables of section 2
 lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS      # disk letters can change when disks are added/removed
 ./setup.sh mount "$DISK_DEVICE"
