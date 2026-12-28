@@ -173,6 +173,7 @@ fetch_one() { # fetch_one <file> "<urls>" <md5>
 do_fetch() {
     local p
     mkdir -p "$SRC"
+    fix_resolv
     [[ $(downloader) != none ]] || die "neither curl nor wget is installed"
     for p in "${ORDER[@]}"; do
         selected "$p" || continue
