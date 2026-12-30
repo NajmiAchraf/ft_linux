@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install_git.sh -- Git and every dependency, following the BLFS "git" (development, r13.1)
+# install_git.sh -- Git and every dependency, following the BLFS 13.1 Git recipe
 # book, pages checked: git, curl, rust, cmake, libpsl, libidn2, libunistring, libtasn1,
 # p11-kit, make-ca, nghttp2, libarchive, libuv, libssh2.
 #
@@ -26,13 +26,15 @@
 #   JOBS=N                  parallel jobs (default nproc)  RUST_JOBS=N  jobs for x.py (default
 #                           min(JOBS, RAM/2GB))
 #   ONLY=pkg  FROM=pkg      build one package / start from a package
+#   FORCE=pkg               rebuild a package even if it is recorded as done
+#   CA_BUNDLE=/path/file    Mozilla PEM bundle used if make-ca creates no OpenSSL hashes
 #   GIT_MANPAGES=0          do not install the prebuilt git man pages
 #   KEEP_BUILD=1            keep unpacked source trees after success
 #   VER_<pkg>=x.y.z         override a version, e.g. VER_nghttp2=1.70.0 (md5 check is then skipped
 #                           unless MD5_<pkg> is also given)
 #
-# Finished packages are recorded in $STATE; logs go to $LOGDIR/<pkg>.log. After any failure
-# fix the cause and run the same command again: finished packages are skipped.
+# Finished packages are recorded as pkg@version in $STATE (legacy pkg-only entries are accepted);
+# logs go to $LOGDIR/<pkg>.log. After any failure, fix the cause and rerun: finished packages skip.
 set -Eeuo pipefail
 
 SRC=${SRC:-/sources}
@@ -60,28 +62,28 @@ on_err() {
 trap 'on_err $LINENO' ERR
 
 # ----------------------------------------------------------------------------- package table
-# Versions/MD5 from the BLFS r13.1 pages (nghttp2 1.72.0 md5 verified against the download).
+# Versions and MD5 sums from the BLFS 13.1 pages.
 declare -A VER=(
-    [libunistring]=1.5   [libidn2]=2.3.8     [libpsl]=0.23.3    [libtasn1]=4.21.0
-    [p11-kit]=0.26.6     [make-ca]=1.16.1    [nghttp2]=1.72.0   [curl]=8.24.0
-    [libarchive]=3.8.12  [libuv]=1.53.0      [cmake]=4.5.2      [libssh2]=1.11.1
-    [rustc]=1.100.0      [git]=2.98.0
+    [libunistring]=1.4.2 [libidn2]=2.3.8     [libpsl]=0.23.3    [libtasn1]=4.21.0
+    [p11-kit]=0.26.5     [make-ca]=1.16.1    [nghttp2]=1.70.0   [curl]=8.21.0
+    [libarchive]=3.8.9   [libuv]=1.52.1      [cmake]=4.4.2      [libssh2]=1.11.1
+    [rustc]=1.97.1       [git]=2.55.0
 )
 declare -A MD5=(
-    [libunistring]=5abc46a6682ab164c6b7725a37e83c49
+    [libunistring]=e033195d90d0803063f3fecc77148124
     [libidn2]=a8e113e040d57a523684e141970eea7a
     [libpsl]=596df43f3c2a8f1d4a677b032ccbc820
     [libtasn1]=2ee1d9f3aa66f1e308c46a283aa9a8c2
-    [p11-kit]=aa172980ed37ed1a6f8f7255a5798c6e
+    [p11-kit]=308306e889850bff08fae74ae7897a21
     [make-ca]=bf9cea2d24fc5344d4951b49f275c595
-    [nghttp2]=43708a7f3e9172aa1dc2a7ac659e0499
-    [curl]=ca72172ff882c04afed32a4caf99c28a
-    [libarchive]=132a4bc301849f073f796079ff9237f7
-    [libuv]=c4099213c7751373bb58fc6851cb21c7
-    [cmake]=2ff4d3c945e766af094bff0f0b33c7d7
+    [nghttp2]=3df2b4b51caa13b76032bfd2d11d4ab2
+    [curl]=230131079987135cbe1eadb77a04af57
+    [libarchive]=535e3afec5f61d493f0b1b9e8bcf7539
+    [libuv]=db711bbe3822dd4fe51fad0cd78baa57
+    [cmake]=6911f0379d901db23619413f092b99ef
     [libssh2]=38857d10b5c5deb198d6989dacace2e6
-    [rustc]=ff4767885a0b3f3f4167d7f626e22a5a
-    [git]=fcfbef4fb073e7ceab33e8765e17685d
+    [rustc]=c6fc3febcd3b1235cf4f00c3e05559b3
+    [git]=758c02a1b621cc0868ee0a0d99573e6b
 )
 ORDER=(libunistring libidn2 libpsl libtasn1 p11-kit make-ca nghttp2 curl
        libarchive libuv cmake libssh2 rustc git)
@@ -121,7 +123,7 @@ url_for() {
 file_for() { basename "$(url_for "$1" | cut -d' ' -f1)"; }
 # make-ca's GitHub archive URL ends in make-ca-<v>.tar.gz: same basename, fine.
 
-LIBSSH2_PATCH_URL=${LIBSSH2_PATCH_URL:-https://www.linuxfromscratch.org/patches/blfs/svn/libssh2-${VER[libssh2]}-security_fixes-1.patch}
+LIBSSH2_PATCH_URL=${LIBSSH2_PATCH_URL:-https://www.linuxfromscratch.org/patches/blfs/13.1/libssh2-${VER[libssh2]}-security_fixes-1.patch}
 LIBSSH2_PATCH=libssh2-${VER[libssh2]}-security_fixes-1.patch
 GIT_MAN_URL="https://www.kernel.org/pub/software/scm/git/git-manpages-${VER[git]}.tar.xz https://mirrors.edge.kernel.org/pub/software/scm/git/git-manpages-${VER[git]}.tar.xz"
 GIT_MAN=git-manpages-${VER[git]}.tar.xz
@@ -129,6 +131,21 @@ GIT_MAN=git-manpages-${VER[git]}.tar.xz
 selected() { # selected <pkg>: is the package part of this run?
     [[ $1 == rustc && $WITH_RUST != 1 ]] && return 1
     return 0
+}
+
+valid_package() {
+    local package
+    for package in "${ORDER[@]}"; do
+        [[ $package == "$1" ]] && return 0
+    done
+    return 1
+}
+
+validate_selection() {
+    [[ -z ${ONLY:-} ]] || valid_package "$ONLY" || die "unknown package in ONLY: $ONLY"
+    [[ -z ${FROM:-} ]] || valid_package "$FROM" || die "unknown package in FROM: $FROM"
+    [[ -z ${FORCE:-} ]] || valid_package "$FORCE" || die "unknown package in FORCE: $FORCE"
+    [[ -z ${ONLY:-} || -z ${FROM:-} ]] || die "ONLY and FROM cannot be used together"
 }
 
 # ----------------------------------------------------------------------------- download
@@ -172,6 +189,7 @@ fetch_one() { # fetch_one <file> "<urls>" <md5>
 
 do_fetch() {
     local p
+    validate_selection
     mkdir -p "$SRC"
     fix_resolv
     [[ $(downloader) != none ]] || die "neither curl nor wget is installed"
@@ -191,8 +209,14 @@ do_fetch() {
 }
 
 # ----------------------------------------------------------------------------- state
-is_done() { grep -qx "$1" "$STATE" 2>/dev/null; }
-mark_done() { echo "$1" >> "$STATE"; }
+is_done() {
+    grep -Fqx "$1@${VER[$1]}" "$STATE" 2>/dev/null ||
+        grep -Fqx "$1" "$STATE" 2>/dev/null
+}
+mark_done() {
+    local marker="$1@${VER[$1]}"
+    grep -Fqx "$marker" "$STATE" 2>/dev/null || printf '%s\n' "$marker" >> "$STATE"
+}
 
 # ----------------------------------------------------------------------------- environment checks
 preflight() {
@@ -289,8 +313,74 @@ EOF
     ln -sfv ./pkcs11/p11-kit-trust.so /usr/lib/libnssckbi.so
 }
 
+find_mozilla_ca_bundle() {
+    local candidate
+    local candidates=()
+    [[ -z ${CA_BUNDLE:-} ]] || candidates+=("$CA_BUNDLE")
+    candidates+=(
+        /etc/ssl/certs/ca-certificates.crt
+        /etc/pki/tls/certs/ca-bundle.crt
+        "$SRC/cacert.pem"
+        "$SRC/ca-certificates.crt"
+    )
+    for candidate in "${candidates[@]}"; do
+        if [[ -s $candidate ]] && grep -q -- '-----BEGIN CERTIFICATE-----' "$candidate"; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+install_mozilla_ca_bundle() {
+    local bundle=$1 cert_count hash_count
+    mkdir -p /etc/ssl/certs /etc/pki/tls/certs
+    if [[ $bundle != /etc/pki/tls/certs/ca-bundle.crt ]]; then
+        cp -f "$bundle" /etc/pki/tls/certs/ca-bundle.crt
+    fi
+
+    cert_count=$(python3 - "$bundle" /etc/ssl/certs <<'PY'
+import pathlib
+import re
+import sys
+
+bundle_path, cert_dir = map(pathlib.Path, sys.argv[1:])
+contents = bundle_path.read_text()
+certificates = re.findall(
+    r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+    contents,
+    re.DOTALL,
+)
+if not certificates:
+    raise SystemExit(f"No PEM certificates found in {bundle_path}")
+for index, certificate in enumerate(certificates):
+    (cert_dir / f"mozilla_root_{index:03d}.pem").write_text(certificate + "\n")
+print(len(certificates))
+PY
+    )
+    [[ $cert_count =~ ^[1-9][0-9]*$ ]] || die "could not extract certificates from $bundle"
+    openssl rehash /etc/ssl/certs
+    hash_count=$(find /etc/ssl/certs -maxdepth 1 -type l -lname 'mozilla_root_*.pem' | wc -l)
+    [[ $hash_count -gt 0 ]] || die "OpenSSL did not create hashed links for the Mozilla CA certificates"
+    info "installed $cert_count Mozilla CA certificates ($hash_count hashed OpenSSL links)"
+}
+
 b_make-ca() {
     sed '/mktemp/s/-t //' -i make-ca
+    python3 - <<'PY'
+from pathlib import Path
+
+path = Path("make-ca")
+source = path.read_text()
+old = 'head -n -33 "${CERTDATA}.tmp" > "${CERTDATA}"'
+new = """awk '/^---$/ || /^read R BLOCK$/ || /^closed$/ {exit} {print}' \\
+      "${CERTDATA}.tmp" > "${CERTDATA}""" + '"'
+if old in source:
+    path.write_text(source.replace(old, new, 1))
+elif "head -n -33" in source:
+    raise SystemExit("unrecognized make-ca certdata download cleanup; refusing an unsafe build")
+PY
+
     make install
     install -vdm755 /etc/ssl/local
     # generate the system certificate stores. make-ca downloads certdata.txt itself with
@@ -298,12 +388,18 @@ b_make-ca() {
     if ! /usr/sbin/make-ca -g; then
         if [[ -f $SRC/certdata.txt ]]; then
             warn "online certdata download failed: using $SRC/certdata.txt"
-            /usr/sbin/make-ca -C "$SRC/certdata.txt"
+            /usr/sbin/make-ca -C "$SRC/certdata.txt" || warn "make-ca could not process $SRC/certdata.txt"
         else
-            die "make-ca -g failed (no network/DNS?). Put certdata.txt in $SRC and re-run."
+            warn "make-ca -g failed; checking for an existing Mozilla CA bundle"
         fi
     fi
-    [[ -d /etc/ssl/certs && -n $(ls -A /etc/ssl/certs 2>/dev/null) ]] || die "/etc/ssl/certs is empty after make-ca"
+    if ! find /etc/ssl/certs -maxdepth 1 -type l -name '*.0' -print -quit 2>/dev/null | grep -q .; then
+        local bundle
+        bundle=$(find_mozilla_ca_bundle) || die \
+            "make-ca produced no hashed certificates and no valid Mozilla bundle was found; place ca-certificates.crt in /etc/ssl/certs or $SRC"
+        warn "make-ca produced no hashed certificates; populating the OpenSSL and TLS stores from $bundle"
+        install_mozilla_ca_bundle "$bundle"
+    fi
 }
 
 b_nghttp2() {
@@ -373,7 +469,7 @@ b_rustc() {
     # LLVM is built instead, so "link-shared" and the llvm-config targets are left out.
     cat > bootstrap.toml << EOF
 # generated by install_git.sh from the BLFS bootstrap.toml (shipped LLVM variant)
-change-id = 162423
+change-id = 154587
 
 [llvm]
 targets = "X86"
@@ -460,7 +556,12 @@ b_git() {
 run_pkg() {
     local p=$1 file tb first dir fn log rc
     selected "$p" || { info "skip $p (disabled)"; return 0; }
-    if is_done "$p" && [[ ${FORCE:-} != "$p" ]]; then info "skip $p-${VER[$p]} (done)"; return 0; fi
+    if [[ ${FORCE:-} == "$p" ]]; then
+        sed -i -e "/^$p\$/d" -e "/^$p@/d" "$STATE"
+    elif is_done "$p"; then
+        info "skip $p-${VER[$p]} (done)"
+        return 0
+    fi
     file=$(file_for "$p"); tb=$SRC/$file
     [[ -f $tb ]] || die "$tb missing: run '$0 fetch' first"
     md5_ok "$tb" "${MD5[$p]:-}" || die "$file is corrupt (MD5 mismatch): delete it and run '$0 fetch'"
@@ -468,7 +569,8 @@ run_pkg() {
 
     log "$p-${VER[$p]}"
     first=$(tar -tf "$tb" | head -n1 || true); dir=${first%%/*}
-    [[ -n $dir ]] || die "cannot read $tb"
+    [[ $first == "$dir/"* && $dir =~ ^[A-Za-z0-9._+-]+$ && $dir != "." && $dir != ".." ]] \
+        || die "unexpected top-level path in $tb: ${first:-<empty>}"
     rm -rf "${BUILD_DIR:?}/$dir"
     tar -xf "$tb" -C "$BUILD_DIR"
     fn=b_$p; log=$LOGDIR/$p.log
@@ -491,6 +593,7 @@ run_pkg() {
 
 do_build() {
     local p started=0
+    validate_selection
     preflight
     fix_resolv
     for p in "${ORDER[@]}"; do
@@ -528,6 +631,7 @@ do_list() {
 do_reset() {
     local t=${1:-}
     [[ -n $t ]] || die "usage: $0 reset <pkg|all>"
+    [[ $t == all ]] || valid_package "$t" || die "unknown package: $t"
     mkdir -p "$STATE_DIR"; touch "$STATE"
     if [[ $t == all ]]; then : > "$STATE"; else sed -i "/^$t\$/d" "$STATE"; fi
     info "reset $t"
@@ -539,7 +643,14 @@ do_reset() {
 case ${1:-help} in
     fetch) do_fetch ;;
     build) do_build ;;
-    all)   [[ $(downloader) != none ]] && do_fetch || warn "no downloader: assuming sources already in $SRC"; do_build ;;
+    all)
+        if [[ $(downloader) != none ]]; then
+            do_fetch
+        else
+            warn "no downloader: assuming sources already in $SRC"
+        fi
+        do_build
+        ;;
     list)  do_list ;;
     reset) do_reset "${2:-}" ;;
     *)     sed -n '2,36p' "$0" ;;
