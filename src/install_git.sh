@@ -569,10 +569,15 @@ run_pkg() {
 
     log "$p-${VER[$p]}"
     first=$(tar -tf "$tb" | head -n1 || true); dir=${first%%/*}
-    [[ $first == "$dir/"* && $dir =~ ^[A-Za-z0-9._+-]+$ && $dir != "." && $dir != ".." ]] \
+    [[ ( $first == "$dir" || $first == "$dir/"* ) &&
+       $dir =~ ^[A-Za-z0-9._+-]+$ && $dir != "." && $dir != ".." ]] \
         || die "unexpected top-level path in $tb: ${first:-<empty>}"
-    rm -rf "${BUILD_DIR:?}/$dir"
-    tar -xf "$tb" -C "$BUILD_DIR"
+    if [[ -d $BUILD_DIR/$dir && ! -L $BUILD_DIR/$dir && ${FORCE:-} != "$p" ]]; then
+        info "reusing existing source tree $BUILD_DIR/$dir"
+    else
+        rm -rf "${BUILD_DIR:?}/$dir"
+        tar -xf "$tb" -C "$BUILD_DIR"
+    fi
     fn=b_$p; log=$LOGDIR/$p.log
     info "log: $log"
     # NOT "if ! ( ... )": inside a tested command bash ignores set -e and failures would go unnoticed
