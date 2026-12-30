@@ -554,7 +554,7 @@ b_git() {
 
 # ----------------------------------------------------------------------------- driver
 run_pkg() {
-    local p=$1 file tb first dir fn log rc
+    local p=$1 file tb first dir source_tree fn log rc
     selected "$p" || { info "skip $p (disabled)"; return 0; }
     if [[ ${FORCE:-} == "$p" ]]; then
         sed -i -e "/^$p\$/d" -e "/^$p@/d" "$STATE"
@@ -572,12 +572,21 @@ run_pkg() {
     [[ ( $first == "$dir" || $first == "$dir/"* ) &&
        $dir =~ ^[A-Za-z0-9._+-]+$ && $dir != "." && $dir != ".." ]] \
         || die "unexpected top-level path in $tb: ${first:-<empty>}"
-    if [[ -d $BUILD_DIR/$dir && ! -L $BUILD_DIR/$dir && ${FORCE:-} != "$p" ]]; then
-        info "reusing existing source tree $BUILD_DIR/$dir"
+    source_tree=$BUILD_DIR/$dir
+    if [[ -d $source_tree && ! -L $source_tree && ${FORCE:-} != "$p" ]]; then
+        if [[ $p == rustc && ! -x $source_tree/x.py ]]; then
+            warn "Rust source tree is incomplete (missing executable x.py); re-extracting cached archive"
+            rm -rf "${BUILD_DIR:?}/$dir"
+            tar -xf "$tb" -C "$BUILD_DIR"
+        else
+            info "reusing existing source tree $source_tree"
+        fi
     else
         rm -rf "${BUILD_DIR:?}/$dir"
         tar -xf "$tb" -C "$BUILD_DIR"
     fi
+    [[ $p != rustc || -x $source_tree/x.py ]] \
+        || die "Rust source archive did not extract executable x.py into $source_tree"
     fn=b_$p; log=$LOGDIR/$p.log
     info "log: $log"
     # NOT "if ! ( ... )": inside a tested command bash ignores set -e and failures would go unnoticed
